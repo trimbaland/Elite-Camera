@@ -10,31 +10,37 @@ class LogicTest {
     /** Exposure total that EV100 [ev] calls for at f/1.8. */
     private fun light(ev: Double) = 1.8.pow(2) / 2.0.pow(ev)
 
+    private fun pick(ev: Double, speed: Double) = ExposureProgram.choose(light(ev), speed, s24, 50)
+
     @Test fun daylightRunningIsFrozen() {
-        val e = ExposureProgram.choose(light(12.0), 2700.0, s24)
+        val e = pick(12.0, 2700.0)
         assertTrue("$e", e.seconds <= 1 / 650.0 && e.iso <= 200)
     }
 
-    @Test fun brightRoomRunningKeepsFastShutter() {
-        val e = ExposureProgram.choose(light(8.0), 2700.0, s24)
-        assertTrue("$e", e.seconds <= 1 / 400.0 && e.iso in 200..1700)
+    /** The scene from the first real test: ISO 2650 at 1/400, a child standing, lamps pulsing at 100 Hz. */
+    @Test fun eveningRoomUsesOneLampPulse() {
+        val e = ExposureProgram.choose(26.5 / 400, 600.0, s24, 50)
+        assertEquals(1 / 100.0, e.seconds, 1e-9)
+        assertTrue("$e", e.iso in 600..720)
+        assertEquals(1 / 120.0, ExposureProgram.choose(26.5 / 400, 600.0, s24, 60).seconds, 1e-9)
     }
 
-    @Test fun dimRoomNeverDropsBelowUsableSpeedForMovement() {
-        val e = ExposureProgram.choose(light(4.0), 2700.0, s24)
-        assertTrue("$e", e.seconds <= 1 / 199.0 && e.iso == 3200)
+    @Test fun eveningRoomSpeedsUpForRunning() {
+        val e = ExposureProgram.choose(26.5 / 400, 2700.0, s24, 50)
+        assertTrue("$e", e.seconds < 1 / 300.0 && e.iso <= 3200)
     }
 
-    @Test fun stillSubjectInDimRoomGetsCleanerPicture() {
-        val still = ExposureProgram.choose(light(5.5), 0.0, s24)
-        val run = ExposureProgram.choose(light(5.5), 2700.0, s24)
-        assertTrue(still.iso < run.iso && still.seconds <= 1 / 60.0)
+    @Test fun veryDimStaysWithinLampPulses() {
+        for (v in listOf(0.0, 600.0, 3000.0)) {
+            val s = pick(3.0, v).seconds
+            assertTrue("$s", listOf(1 / 100.0, 1 / 50.0).any { kotlin.math.abs(it - s) < 1e-9 })
+        }
     }
 
     @Test fun brightnessIsKeptWheneverTheSensorAllowsIt() {
-        for (ev in 6..16) for (v in listOf(0.0, 800.0, 2700.0, 6000.0)) {
+        for (ev in 5..16) for (v in listOf(0.0, 800.0, 2700.0, 6000.0)) {
             val t = light(ev.toDouble())
-            val e = ExposureProgram.choose(t, v, s24)
+            val e = pick(ev.toDouble(), v)
             if (e.iso < 3200) assertEquals("ev $ev speed $v", 1.0, e.total / t, 0.05)
         }
     }
@@ -43,7 +49,7 @@ class LogicTest {
         for (ev in 2..16) {
             var last = 1.0
             for (v in 0..8000 step 100) {
-                val s = ExposureProgram.choose(light(ev.toDouble()), v.toDouble(), s24).seconds
+                val s = pick(ev.toDouble(), v.toDouble()).seconds
                 assertTrue("ev $ev speed $v", s <= last * 1.0001)
                 last = s
             }
@@ -98,6 +104,15 @@ class LogicTest {
 
     @Test fun statusWordsFollowTheLight() {
         assertEquals(Freeze.FROZEN, ExposureProgram.rate(Exposure(1 / 1000.0, 200), 2700.0))
-        assertEquals(Freeze.NEEDS_LIGHT, ExposureProgram.rate(Exposure(1 / 200.0, 3200), 2700.0))
+        assertEquals(Freeze.NEEDS_LIGHT, ExposureProgram.rate(Exposure(1 / 100.0, 3200), 2700.0))
+    }
+
+    @Test fun `outline crop surrounds everyone and stays in the picture`() {
+        val m = FloatArray(100)
+        assertEquals(Crop(0f, 0f, 1f, 1f), Vision.around(m, 10))
+        m[3 * 10 + 4] = 1f; m[9 * 10 + 6] = 1f
+        val c = Vision.around(m, 10)
+        assertEquals(.364f, c.l, .001f); assertEquals(.736f, c.r, .001f)
+        assertEquals(.244f, c.t, .001f); assertEquals(1f, c.b, 0f)
     }
 }

@@ -35,23 +35,56 @@ float motion(const uint8_t *prev, const uint8_t *cur, int w, int h, Rect roi);
 /** Aligns the other frames to frames[ref] and averages them, rejecting anything that does not match. */
 void merge(const std::vector<const Image *> &frames, int ref, Image &out);
 
+/**
+ * Removes the dark bands that mains lighting leaves in short exposures. Consecutive frames catch the
+ * lamp at different points of its cycle, so their average is free of bands and serves as the target.
+ * Returns the strongest correction made, 0 for none.
+ */
+float deflicker(std::vector<Image *> &frames);
+
+/** Grain left in an image, as a standard deviation in luma steps. */
+float noiseLevel(const Image &img);
+
+/** Multi-scale denoise driven by the measured grain. strength 1 is the normal amount. */
+void denoise(Image &img, float strength);
+
 struct Look {
     float shadows;   // 0..1 local shadow lift
     float contrast;  // 0..1
     float vibrance;  // 0..1, skin tones receive a fraction
-    float warmth;    // -1..1
     float sharpen;   // 0..1.5
-    float chromaNr;  // 0..1
+    float neutral;   // 0..1 how much of a colour cast to remove
+    float brighten;  // multiplier wanted for the subject, 1 for none
 };
 void finish(Image &img, const Look &look);
 
-/** Refines a coarse person mask (row-major floats) against image edges. Returns w/4 x h/4 floats. */
-std::vector<float> refineMask(const Image &img, const float *mask, int mw, int mh);
+/** What stays sharp and how far out of focus the rest is, both 0..1 on a w x h grid. */
+struct Focus {
+    int w = 0, h = 0;
+    std::vector<float> mask, defocus;
+};
+
+/** Square n x n network output covering part of the picture; edges in 0..1. */
+struct Patch {
+    const float *d;
+    int n;
+    float l, t, r, b;
+};
 
 /**
- * Lens-style background blur. down says which image side is the ground: 0 bottom, 90 right,
- * 180 top, 270 left. strength 0..1.
+ * Combines three opinions. people finds every person but coarsely; matte is precise down to strands of
+ * hair but may keep something behind them; near (larger is closer, null if unknown) settles it, and sets how
+ * blur grows with distance, as in a lens. Expects an upright picture.
  */
-void bokeh(const Image &in, const std::vector<float> &mask4, float strength, int down, Image &out);
+Focus focusMap(const Image &img, Patch people, Patch matte, const float *near, int nw, int nh);
+
+/** Turns the picture clockwise by 0, 90, 180 or 270 degrees. */
+Image rotated(const Image &in, int degrees);
+
+/**
+ * Lens blur. The picture is split into depth layers that are blurred separately and stacked from the back,
+ * so nearer things keep clean edges. radius is the largest blur, as a share of the long side.
+ */
+void bokeh(const Image &in, const Focus &focus, float radius, Image &out);
 
 }  // namespace elite

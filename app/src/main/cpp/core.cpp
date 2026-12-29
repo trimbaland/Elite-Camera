@@ -279,7 +279,19 @@ void smallLuma(const uint8_t *y, int stride, int w, int h, uint8_t *out, int sw,
 
 float motion(const uint8_t *prev, const uint8_t *cur, int w, int h, Rect q) {
     constexpr int T = 12, R = 9;
-    View a{cur, w, h}, b{prev, w, h};
+    // Zero-mean difference, so lamp flicker and exposure steps do not read as movement.
+    auto zsad = [&](int x, int y, int dx, int dy, int limit) {
+        int x2 = x + dx, y2 = y + dy;
+        if (x2 < 0 || y2 < 0 || x2 + T > w || y2 + T > h) return kFar;
+        int m = 0;
+        for (int j = 0; j < T; j++)
+            for (int i = 0; i < T; i++) m += cur[(y + j) * w + x + i] - prev[(y2 + j) * w + x2 + i];
+        m = int(std::lround(m / float(T * T)));
+        int s = 0;
+        for (int j = 0; j < T && s < limit; j++)
+            for (int i = 0; i < T; i++) s += std::abs(cur[(y + j) * w + x + i] - prev[(y2 + j) * w + x2 + i] - m);
+        return s;
+    };
     std::vector<float> speeds;
     q.l = clampi(q.l, 0, w - T);
     q.t = clampi(q.t, 0, h - T);
@@ -294,14 +306,14 @@ float motion(const uint8_t *prev, const uint8_t *cur, int w, int h, Rect q) {
                     texture += std::abs(p[0] - p[1]) + std::abs(p[0] - p[w]);
                 }
             if (texture < T * T * 5) continue;  // flat tiles give meaningless matches
-            int zero = sad(a, b, x, y, 0, 0, T, kFar), cost = zero, bx = 0, by = 0;
+            int zero = zsad(x, y, 0, 0, kFar), cost = zero, bx = 0, by = 0;
             if (zero < T * T * 2) {
                 speeds.push_back(0);
                 continue;
             }
             for (int dy = -R; dy <= R; dy++)
                 for (int dx = -R; dx <= R; dx++) {
-                    int s = sad(a, b, x, y, dx, dy, T, cost);
+                    int s = zsad(x, y, dx, dy, cost);
                     if (s < cost) cost = s, bx = dx, by = dy;
                 }
             if (cost > zero * 7 / 10) {  // no convincing match
@@ -310,7 +322,7 @@ float motion(const uint8_t *prev, const uint8_t *cur, int w, int h, Rect q) {
             }
             // Parabola fit for sub-pixel speed.
             auto sub = [&](int dx, int dy) {
-                int l = sad(a, b, x, y, bx - dx, by - dy, T, kFar), r = sad(a, b, x, y, bx + dx, by + dy, T, kFar);
+                int l = zsad(x, y, bx - dx, by - dy, kFar), r = zsad(x, y, bx + dx, by + dy, kFar);
                 if (l == kFar || r == kFar || l + r - 2 * cost <= 0) return 0.f;
                 return clampf(.5f * (l - r) / float(l + r - 2 * cost), -.5f, .5f);
             };
@@ -498,6 +510,273 @@ void merge(const std::vector<const Image *> &frames, int ref, Image &out) {
         }
 }
 
+float deflicker(std::vector<Image *> &f) {
+    const int n = int(f.size());
+    if (n < 3) return 0;
+    const int w = f[0]->w, h = f[0]->h, B = 24, S = 4, rows = h / S;
+    // Linear-light brightness of each group of rows, in B blocks across, so a moving child only spoils some.
+    static const std::vector<float> lin = [] {
+        std::vector<float> t(256);
+        for (int i = 0; i < 256; i++) t[i] = std::pow(i / 255.f, 2.2f) + .002f;
+        return t;
+    }();
+    std::vector<std::vector<float>> p(n, std::vector<float>(size_t(rows) * B));
+    for (int k = 0; k < n; k++)
+        parallelRows(rows, 32, [&](int a, int b) {
+            for (int r = a; r < b; r++)
+                for (int c = 0; c < B; c++) {
+                    double s = 0;
+                    int m = 0;
+                    for (int j = 0; j < S; j += 2)
+                        for (int x = c * w / B; x < (c + 1) * w / B; x += 3, m++) s += lin[f[k]->y()[size_t(r * S + j) * w + x]];
+                    p[k][size_t(r) * B + c] = float(s / m);
+                }
+        });
+    float worst = 0;
+    std::vector<std::vector<float>> gain(n, std::vector<float>(rows));
+    for (int k = 0; k < n; k++) {
+        std::vector<float> raw(rows);
+        for (int r = 0; r < rows; r++) {
+            float v[24];
+            for (int c = 0; c < B; c++) {
+                float m = 0;
+                for (int q = 0; q < n; q++) m += p[q][size_t(r) * B + c];
+                v[c] = m / n / p[k][size_t(r) * B + c];
+            }
+            std::nth_element(v, v + B / 2, v + B);
+            raw[r] = v[B / 2];
+        }
+        const int R = std::max(2, rows / 60);  // bands span hundreds of rows; anything finer is picture
+        for (int r = 0; r < rows; r++) {
+            float s = 0;
+            int m = 0;
+            for (int j = std::max(0, r - R); j <= std::min(rows - 1, r + R); j++) s += raw[j], m++;
+            gain[k][r] = clampf(s / m, .5f, 2.f);
+            worst = std::max(worst, std::fabs(gain[k][r] - 1));
+        }
+    }
+    if (worst < .015f) return 0;
+    for (int k = 0; k < n; k++)
+        parallelRows(h / 2, 16, [&](int a, int b) {
+            for (int y = a * 2; y < b * 2; y++) {
+                float g = clampf((y + .5f) / S - .5f, 0, rows - 1.001f);
+                int i = int(g);
+                float q = std::pow(gain[k][i] + (gain[k][std::min(rows - 1, i + 1)] - gain[k][i]) * (g - i), 1 / 2.2f);
+                uint8_t t[256];
+                for (int v = 0; v < 256; v++) t[v] = u8(v * q);
+                uint8_t *r = f[k]->y() + size_t(y) * w;
+                for (int x = 0; x < w; x++) r[x] = t[r[x]];
+                if (!(y & 1)) {
+                    uint8_t *c = f[k]->vu() + size_t(y / 2) * w;
+                    for (int x = 0; x < w; x++) c[x] = u8((c[x] - 128) * q + 128);
+                }
+            }
+        });
+    return worst;
+}
+
+namespace {
+
+/** Standard deviation of grain in a float plane: most small blocks of a photo hold little real detail. */
+float planeNoise(const std::vector<float> &p, int w, int h) {
+    std::vector<float> v;
+    const int B = 6, step = std::max(B, int(std::sqrt(double(w) * h / 40000.)));
+    for (int y = 1; y + B + 1 < h; y += step)
+        for (int x = 1; x + B + 1 < w; x += step) {
+            float s = 0, m = 0;
+            for (int j = 0; j < B; j++)
+                for (int i = 0; i < B; i++) {
+                    const float *q = &p[size_t(y + j) * w + x + i];
+                    // Difference of two Laplacians: zero for flats, ramps and smooth curves.
+                    float d = q[-w - 1] - 2 * q[-w] + q[-w + 1] - 2 * q[-1] + 4 * q[0] - 2 * q[1] + q[w - 1] - 2 * q[w] + q[w + 1];
+                    s += d * d;
+                    m += q[0];
+                }
+            m /= B * B;
+            if (m > .03f && m < .95f) v.push_back(s / (B * B));
+        }
+    if (v.size() < 50) return 0;
+    auto it = v.begin() + v.size() / 4;
+    std::nth_element(v.begin(), it, v.end());
+    return std::sqrt(*it) / 6.f * 1.1f;
+}
+
+struct Fp {
+    int w, h;
+    std::vector<float> d;
+};
+Fp halfF(const Fp &a) {
+    Fp o{a.w / 2, a.h / 2, std::vector<float>(size_t(a.w / 2) * (a.h / 2))};
+    parallelRows(o.h, 32, [&](int s, int e) {
+        for (int y = s; y < e; y++)
+            for (int x = 0; x < o.w; x++) {
+                const float *p = &a.d[size_t(2 * y) * a.w + 2 * x], *q = p + a.w;
+                o.d[size_t(y) * o.w + x] = (p[0] + p[1] + q[0] + q[1]) * .25f;
+            }
+    });
+    return o;
+}
+/** Bilinear enlargement by two, matching halfF. */
+Fp twice(const Fp &a, int w, int h) {
+    Fp o{w, h, std::vector<float>(size_t(w) * h)};
+    parallelRows(h, 32, [&](int s, int e) {
+        for (int y = s; y < e; y++) {
+            int y0 = clampi((y - 1) >> 1, 0, a.h - 1), y1 = clampi(y0 + ((y == 0) ? 0 : 1), 0, a.h - 1);
+            float fy = (y & 1) ? .25f : .75f;
+            const float *p = &a.d[size_t(y0) * a.w], *q = &a.d[size_t(y1) * a.w];
+            for (int x = 0; x < w; x++) {
+                int x0 = clampi((x - 1) >> 1, 0, a.w - 1), x1 = clampi(x0 + ((x == 0) ? 0 : 1), 0, a.w - 1);
+                float fx = (x & 1) ? .25f : .75f;
+                float t = p[x0] + (p[x1] - p[x0]) * fx, b = q[x0] + (q[x1] - q[x0]) * fx;
+                o.d[size_t(y) * w + x] = t + (b - t) * fy;
+            }
+        }
+    });
+    return o;
+}
+
+/**
+ * Non-local means over several planes sharing one set of weights. Averages places that look alike,
+ * which keeps hair and fabric where a plain blur would smear them. scale[i] converts plane i to
+ * units of its own grain.
+ */
+void nlm(std::vector<Fp *> planes, const std::vector<float> &scale, int search, float h2) {
+    const int w = planes[0]->w, h = planes[0]->h, P = 1, C = int(planes.size());
+    std::vector<std::vector<float>> out(C, std::vector<float>(size_t(w) * h));
+    parallelRows((h + 31) / 32, 1, [&](int a, int b) {
+        for (int t = a; t < b; t++) {
+            const int y0 = t * 32, y1 = std::min(h, y0 + 32), H = y1 - y0;
+            const int eh = H + 2 * P;
+            std::vector<float> diff(size_t(w + 2 * P) * eh), sum(size_t(w) * H * C, 0.f), ws(size_t(w) * H, 0.f), col(w + 2 * P);
+            for (int dy = -search; dy <= search; dy++)
+                for (int dx = -search; dx <= search; dx++) {
+                    if (dx * dx + dy * dy > search * search + 1) continue;
+                    if (dx || dy) {
+                        for (int j = 0; j < eh; j++) {
+                            int yy = clampi(y0 + j - P, 0, h - 1), y2 = clampi(yy + dy, 0, h - 1);
+                            float *o = &diff[size_t(j) * (w + 2 * P)];
+                            std::fill(o, o + w + 2 * P, 0.f);
+                            for (int c = 0; c < C; c++) {
+                                const float *p = &planes[c]->d[size_t(yy) * w], *q = &planes[c]->d[size_t(y2) * w];
+                                const float k = scale[c] * scale[c];
+                                const int l = std::max(0, -dx), r = std::min(w, w - dx);
+                                for (int x = l; x < r; x++) {
+                                    float d = p[x] - q[x + dx];
+                                    o[x + P] += d * d * k;
+                                }
+                                for (int x = 0; x < l; x++) o[x + P] += 1e3f;
+                                for (int x = r; x < w; x++) o[x + P] += 1e3f;
+                            }
+                        }
+                    }
+                    for (int j = 0; j < H; j++) {
+                        int y2 = clampi(y0 + j + dy, 0, h - 1);
+                        const float *d0 = &diff[size_t(j) * (w + 2 * P)], *d1 = d0 + w + 2 * P, *d2 = d1 + w + 2 * P;
+                        float *W = &ws[size_t(j) * w];
+                        if (dx || dy)
+                            for (int x = 0; x < w + 2 * P; x++) col[x] = d0[x] + d1[x] + d2[x];
+                        const int l = std::max(0, -dx), r = std::min(w, w - dx);
+                        for (int x = l; x < r; x++) {
+                            // Expected distance between two noisy copies of the same patch is 2 per plane.
+                            float v = (dx || dy) ? (col[x] + col[x + 1] + col[x + 2]) / 9.f - 2.f * C : 0.f;
+                            v = v > 0 ? v * h2 : 0.f;
+                            float g = v >= 4 ? 0.f : (1 - v * .25f) * (1 - v * .25f);
+                            g *= g;
+                            W[x] += g;
+                            for (int c = 0; c < C; c++) sum[(size_t(j) + size_t(c) * H) * w + x] += g * planes[c]->d[size_t(y2) * w + x + dx];
+                        }
+                    }
+                }
+            for (int c = 0; c < C; c++)
+                for (int j = 0; j < H; j++)
+                    for (int x = 0; x < w; x++)
+                        out[c][size_t(y0 + j) * w + x] = sum[(size_t(j) + size_t(c) * H) * w + x] / ws[size_t(j) * w + x];
+        }
+    });
+    for (int c = 0; c < C; c++) planes[c]->d.swap(out[c]);
+}
+
+/** Keeps the part of a detail layer that stands above the grain. */
+void shrink(Fp &detail, float sigma, float keepGrain) {
+    std::vector<float> e(detail.d.size());
+    for (size_t i = 0; i < e.size(); i++) e[i] = detail.d[i] * detail.d[i];
+    boxBlur(e, detail.w, detail.h, 2);
+    const float s2 = sigma * sigma;
+    for (size_t i = 0; i < e.size(); i++) detail.d[i] *= std::max(keepGrain, clampf((e[i] - 1.3f * s2) / (e[i] + 1e-9f), 0, 1));
+}
+
+Fp lumaOf(const Image &img) {
+    Fp y{img.w, img.h, std::vector<float>(size_t(img.w) * img.h)};
+    for (size_t i = 0; i < y.d.size(); i++) y.d[i] = img.y()[i] / 255.f;
+    return y;
+}
+
+}  // namespace
+
+float noiseLevel(const Image &img) {
+    Fp h = halfF(lumaOf(img));
+    return 255 * planeNoise(h.d, h.w, h.h);
+}
+
+void denoise(Image &img, float strength) {
+    const int w = img.w, h = img.h;
+    Fp y0 = lumaOf(img), y1 = halfF(y0);
+    Fp cr{w / 2, h / 2, std::vector<float>(size_t(w / 2) * (h / 2))}, cb = cr;
+    for (size_t i = 0; i < cr.d.size(); i++) cr.d[i] = img.vu()[2 * i] / 255.f, cb.d[i] = img.vu()[2 * i + 1] / 255.f;
+    const float s1 = planeNoise(y1.d, y1.w, y1.h) * strength;
+    auto minus = [](Fp &a, const Fp &b) { for (size_t i = 0; i < a.d.size(); i++) a.d[i] -= b.d[i]; };
+    auto plus = [](Fp &a, const Fp &b) { for (size_t i = 0; i < a.d.size(); i++) a.d[i] += b.d[i]; };
+    Fp d0 = y0;
+    minus(d0, twice(y1, w, h));
+    const float sd = planeNoise(y0.d, w, h) * strength;
+    if (s1 < .0016f && sd < .0025f) return;  // already clean
+
+    // Luma: coarse grain by comparing patches at half size, fine grain by shrinking the detail layer.
+    Fp y1n = y1;
+    if (s1 >= .0016f) {
+        Fp y2 = halfF(y1), e1 = y1;
+        minus(e1, twice(y2, y1.w, y1.h));
+        const float s2 = std::max(planeNoise(y2.d, y2.w, y2.h) * strength, s1 * .3f);
+        nlm({&y2}, {1 / s2}, 3, .5f);
+        nlm({&y1n}, {1 / s1}, 4, .45f);
+        // Blotches larger than the search window come from the quarter-size version.
+        Fp low = halfF(y1n);
+        minus(low, y2);
+        Fp up = twice(low, y1.w, y1.h);
+        for (size_t i = 0; i < y1n.d.size(); i++) y1n.d[i] -= up.d[i] * .6f;
+    }
+    shrink(d0, sd * .75f, .12f);  // a trace of grain looks natural, none looks like plastic
+    Fp yo = twice(y1n, w, h);
+    plus(yo, d0);
+
+    // Colour: grain here is ugly at any size and the eye forgives soft colour, so go three times as far.
+    Fp r1 = halfF(cr), b1 = halfF(cb), y2g = halfF(y1n);
+    Fp dr = cr, db = cb;
+    minus(dr, twice(r1, cr.w, cr.h));
+    minus(db, twice(b1, cb.w, cb.h));
+    const float nr = std::max(.0015f, planeNoise(cr.d, cr.w, cr.h)), nb = std::max(.0015f, planeNoise(cb.d, cb.w, cb.h));
+    const float mr = std::max(.002f, planeNoise(r1.d, r1.w, r1.h)), mb = std::max(.002f, planeNoise(b1.d, b1.w, b1.h));
+    nlm({&r1, &b1, &y2g}, {.6f / mr, .6f / mb, .35f / std::max(.004f, s1)}, 6, .35f);
+    Fp r2 = halfF(r1), b2 = halfF(b1), y3 = halfF(y2g);
+    Fp er = r1, eb = b1;
+    minus(er, twice(r2, r1.w, r1.h));
+    minus(eb, twice(b2, b1.w, b1.h));
+    nlm({&r2, &b2, &y3}, {.5f / mr, .5f / mb, .35f / std::max(.004f, s1)}, 5, .35f);
+    r1 = twice(r2, r1.w, r1.h);
+    b1 = twice(b2, b1.w, b1.h);
+    shrink(er, mr * .8f, 0);
+    shrink(eb, mb * .8f, 0);
+    plus(r1, er);
+    plus(b1, eb);
+    shrink(dr, nr * 1.6f * strength, 0);
+    shrink(db, nb * 1.6f * strength, 0);
+    Fp ro = twice(r1, cr.w, cr.h), bo = twice(b1, cb.w, cb.h);
+    plus(ro, dr);
+    plus(bo, db);
+    for (size_t i = 0; i < yo.d.size(); i++) img.y()[i] = u8(yo.d[i] * 255);
+    for (size_t i = 0; i < ro.d.size(); i++) img.vu()[2 * i] = u8(ro.d[i] * 255), img.vu()[2 * i + 1] = u8(bo.d[i] * 255);
+}
+
 void finish(Image &img, const Look &k) {
     const int w = img.w, h = img.h;
     int sw, sh;
@@ -517,9 +796,28 @@ void finish(Image &img, const Look &k) {
     };
     float black = std::min(.05f, pct(.005f) * .8f), white = clampf(pct(.995f) * 1.03f, .92f, 1.f);
 
+    // Colour cast: what the near-neutral mid and bright areas lean towards, removed in part so lamplight stays warm.
+    const int cw = w / 2, ch = h / 2;
+    float castR = 0, castB = 0;
+    if (k.neutral > 0) {
+        double sr = 0, sb = 0, sg = 0;
+        for (int y = 0; y < ch; y += 8)
+            for (int x = 0; x < cw; x += 8) {
+                float Y = img.y()[size_t(2 * y) * w + 2 * x], r = img.vu()[size_t(y) * w + 2 * x] - 128.f, b = img.vu()[size_t(y) * w + 2 * x + 1] - 128.f;
+                float g = smooth(70, 170, Y) * (1 - smooth(8, 24, std::sqrt(r * r + b * b))) * (Y < 250);
+                sr += g * r / (Y + 10);
+                sb += g * b / (Y + 10);
+                sg += g;
+            }
+        if (sg > .02 * (cw / 8) * (ch / 8)) castR = float(sr / sg) * k.neutral, castB = float(sb / sg) * k.neutral;
+    }
+
+    // Brighten through a curve that holds the highlights, as a dodge would, instead of a plain gain.
+    const float lift = clampf(k.brighten, 1, 1.8f);
     float tone[1024];
     for (int i = 0; i < 1024; i++) {
         float x = clampf((i / 1023.f - black) / (white - black), 0, 1);
+        x = x * lift / (1 + (lift - 1) * x);
         float s = x * x * (3 - 2 * x);
         tone[i] = x + (s - x) * k.contrast;
     }
@@ -531,6 +829,8 @@ void finish(Image &img, const Look &k) {
         gain[i] = 1 + k.shadows * .9f * d * (1 - .5f * d);
     }
 
+    // Sharpen only what stands clear of the grain that is left.
+    const float grain = noiseLevel(img), floorY = 1 + 1.6f * grain, amount = k.sharpen / (1 + .25f * grain);
     auto sxY = samplers(w, 8, sw);
     std::vector<uint8_t> src(img.y(), img.y() + size_t(w) * h);
     std::vector<float> ratio(size_t(w / 2) * (h / 2));
@@ -550,8 +850,8 @@ void finish(Image &img, const Look &k) {
             uint8_t *o = img.y() + size_t(y) * w;
             for (int x = 0; x < w; x++) {
                 float in = p[2][x], d = in - blur[x];
-                float core = d > 0 ? std::max(0.f, d - 1.f) : std::min(0.f, d + 1.f);  // leave grain alone
-                float s = in + clampf(core * k.sharpen, -18, 18);
+                float core = d > 0 ? std::max(0.f, d - floorY) : std::min(0.f, d + floorY);  // leave grain alone
+                float s = in + clampf(core * amount, -14, 14);
                 float t = clampf(s / 255.f * lerp2(g0, g1, sxY[x], sy.f), 0, 1);
                 float v = tone[int(t * 1023)];
                 o[x] = u8(v * 255);
@@ -560,28 +860,13 @@ void finish(Image &img, const Look &k) {
         }
     });
 
-    std::vector<uint8_t> c0(img.vu(), img.vu() + size_t(w) * (h / 2));
-    const int cw = w / 2, ch = h / 2;
     parallelRows(ch, 16, [&](int a, int b) {
         for (int y = a; y < b; y++)
             for (int x = 0; x < cw; x++) {
-                const uint8_t *q = &c0[size_t(y) * w + 2 * x];
-                float cr = q[0], cb = q[1];
-                if (k.chromaNr > 0) {  // bilateral on chroma: colour blotches go, colour edges stay
-                    float sr = 0, sb = 0, sg = 0;
-                    for (int j = -4; j <= 4; j += 2)
-                        for (int i = -4; i <= 4; i += 2) {
-                            const uint8_t *e = &c0[size_t(clampi(y + j, 0, ch - 1)) * w + 2 * clampi(x + i, 0, cw - 1)];
-                            float dr = e[0] - cr, db = e[1] - cb, g = std::max(0.f, 1 - (dr * dr + db * db) / 260.f);
-                            sr += g * e[0];
-                            sb += g * e[1];
-                            sg += g;
-                        }
-                    cr += (sr / sg - cr) * k.chromaNr;
-                    cb += (sb / sg - cb) * k.chromaNr;
-                }
-                cr -= 128;
-                cb -= 128;
+                float cr = img.vu()[size_t(y) * w + 2 * x], cb = img.vu()[size_t(y) * w + 2 * x + 1];
+                float Y = src[size_t(2 * y) * w + 2 * x];
+                cr -= 128 + castR * (Y + 10);
+                cb -= 128 + castB * (Y + 10);
                 float m = std::sqrt(cr * cr + cb * cb);
                 float g = 1 + (ratio[size_t(y) * cw + x] - 1) * .8f;
                 if (m > .5f) {
@@ -594,101 +879,176 @@ void finish(Image &img, const Look &k) {
                     if (t > 80) t = 80 + (t - 80) / (1 + (t - 80) / 45.f);  // soft limit, no colour clipping
                     g = std::max(t, std::min(m, m * g)) / m;
                 }
-                img.vu()[size_t(y) * w + 2 * x] = u8(cr * g + 128 + 5 * k.warmth);
-                img.vu()[size_t(y) * w + 2 * x + 1] = u8(cb * g + 128 - 6 * k.warmth);
+                img.vu()[size_t(y) * w + 2 * x] = u8(cr * g + 128);
+                img.vu()[size_t(y) * w + 2 * x + 1] = u8(cb * g + 128);
             }
     });
 }
 
-std::vector<float> refineMask(const Image &img, const float *mask, int mw, int mh) {
-    int w, h;
-    std::vector<float> I = shrinkLuma(img, 4, w, h), p(I.size()), a, b;
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++) {
-            float gx = (x + .5f) * mw / w - .5f, gy = (y + .5f) * mh / h - .5f;
-            int x0 = int(std::floor(gx)), y0 = int(std::floor(gy));
-            auto m = [&](int i, int j) { return mask[clampi(j, 0, mh - 1) * mw + clampi(i, 0, mw - 1)]; };
-            float fx = gx - x0, fy = gy - y0;
-            p[size_t(y) * w + x] = (m(x0, y0) * (1 - fx) + m(x0 + 1, y0) * fx) * (1 - fy) +
-                                   (m(x0, y0 + 1) * (1 - fx) + m(x0 + 1, y0 + 1) * fx) * fy;
-        }
-    for (float &v : p) v = smooth(.2f, .8f, v);
-    std::vector<float> coarse = p;
-    guided(I, p, w, h, std::max(3, w / 160), 2e-4f, a, b);
-    for (size_t i = 0; i < I.size(); i++) {
-        float v = smooth(.12f, .88f, a[i] * I[i] + b[i]);
-        // Trust the network well inside the person and far outside; only the border follows edges.
-        if (coarse[i] > .995f) v = std::max(v, .97f);
-        p[i] = v;
-    }
-    return p;
+Image rotated(const Image &in, int deg) {
+    if (deg == 0) return in;
+    const bool turn = deg == 90 || deg == 270;
+    Image o(turn ? in.h : in.w, turn ? in.w : in.h);
+    auto go = [&](int w, int h, auto put) {
+        parallelRows(h, 32, [&](int a, int b) {
+            for (int y = a; y < b; y++)
+                for (int x = 0; x < w; x++) {
+                    int sx = deg == 90 ? y : deg == 180 ? w - 1 - x : h - 1 - y;
+                    int sy = deg == 90 ? w - 1 - x : deg == 180 ? h - 1 - y : x;
+                    put(size_t(y) * w + x, sx, sy);
+                }
+        });
+    };
+    go(o.w, o.h, [&](size_t i, int sx, int sy) { o.y()[i] = in.y()[size_t(sy) * in.w + sx]; });
+    go(o.w / 2, o.h / 2, [&](size_t i, int sx, int sy) {
+        const uint8_t *c = in.vu() + size_t(sy) * in.w + 2 * sx;
+        o.vu()[2 * i] = c[0], o.vu()[2 * i + 1] = c[1];
+    });
+    return o;
 }
 
-void bokeh(const Image &in, const std::vector<float> &mask, float strength, int down, Image &out) {
-    out = in;
-    if (strength <= .01f) return;
-    const int w = in.w, h = in.h, qw = w / 4, qh = h / 4;
-    const bool vertical = down == 0 || down == 180;
-    const int len = vertical ? qh : qw, across = vertical ? qw : qh;
-    // u runs from the top of the scene (0) to the ground (len-1), however the phone was held.
-    auto rowOf = [&](int x, int y) { return down == 0 ? y : down == 180 ? qh - 1 - y : down == 90 ? x : qw - 1 - x; };
+namespace {
+float bilinear(const float *d, int w, int h, float gx, float gy) {
+    gx = clampf(gx - .5f, 0, w - 1.001f), gy = clampf(gy - .5f, 0, h - 1.001f);
+    int x = int(gx), y = int(gy);
+    float fx = gx - x, fy = gy - y;
+    const float *p = d + size_t(y) * w + x;
+    return (p[0] * (1 - fx) + p[1] * fx) * (1 - fy) + (p[w] * (1 - fx) + p[w + 1] * fx) * fy;
+}
+float at(const Patch &p, float x, float y) {
+    float u = (x - p.l) / (p.r - p.l), v = (y - p.t) / (p.b - p.t);
+    return u < 0 || v < 0 || u > 1 || v > 1 ? 0 : bilinear(p.d, p.n, p.n, u * p.n, v * p.n);
+}
 
-    std::vector<int> count(len, 0);
-    for (int y = 0; y < qh; y++)
-        for (int x = 0; x < qw; x++)
-            if (mask[size_t(y) * qw + x] > .6f) count[rowOf(x, y)]++;
+/** Without a depth map: assume the floor recedes from the feet. */
+void floorGuess(Focus &f) {
     int head = -1, feet = -1;
-    for (int u = 0; u < len; u++)
-        if (count[u] > across / 200) {
-            if (head < 0) head = u;
-            feet = u;
-        }
-    if (head < 0) return;
-
-    // When the feet are in shot, the floor they stand on is at the subject's distance, so it stays in
-    // focus and blur grows away from it. A cut-out with an evenly blurred floor looks pasted on.
-    const float maxR = strength * .021f * std::max(qw, qh);
-    const bool standing = feet < len * .96f && feet - head > len / 8;
-    std::vector<float> radius(len, maxR);
-    if (standing) {
-        float tall = float(feet - head);
-        for (int u = 0; u < len; u++) {
-            float d = u <= feet ? (feet - u) / (tall * .45f) : (u - feet) / (tall * .5f);
-            radius[u] = maxR * (.06f + .94f * smooth(.03f, 1.f, d));
+    for (int y = 0; y < f.h; y++) {
+        int n = 0;
+        for (int x = 0; x < f.w; x++) n += f.mask[size_t(y) * f.w + x] > .6f;
+        if (n > f.w / 200) {
+            if (head < 0) head = y;
+            feet = y;
         }
     }
+    if (head < 0) return;
+    const bool standing = feet < f.h * .96f && feet - head > f.h / 8;
+    const float tall = std::max(1.f, float(feet - head));
+    for (int y = 0; y < f.h; y++) {
+        float d = standing ? std::abs(feet - y) / (tall * .8f) : .35f + .9f * (f.h - y) / float(f.h);
+        std::fill_n(&f.defocus[size_t(y) * f.w], f.w, clampf(d, 0, 1));
+    }
+}
+}  // namespace
 
-    // Linear light, with highlights expanded, so bright points bloom into discs as they do in a lens.
+Focus focusMap(const Image &img, Patch people, Patch matte, const float *nearness, int nw, int nh) {
+    Focus f;
+    std::vector<float> I = shrinkLuma(img, 4, f.w, f.h);
+    const int w = f.w, h = f.h;
+    const size_t N = I.size();
+    f.mask.assign(N, 0);
+    f.defocus.assign(N, 0);
+    std::vector<float> sure(N);
+    parallelRows(h, 16, [&](int a, int b) {
+        for (int y = a; y < b; y++)
+            for (int x = 0; x < w; x++) {
+                size_t i = size_t(y) * w + x;
+                float u = (x + .5f) / w, v = (y + .5f) / h;
+                f.mask[i] = smooth(.04f, .96f, at(matte, u, v));
+                sure[i] = smooth(.75f, .95f, at(people, u, v));
+            }
+    });
+    // The matte follows one main person. Anyone else the finder is certain of joins in.
+    for (size_t i = 0; i < N; i++) f.mask[i] = std::max(f.mask[i], sure[i]);
+    if (!nearness) {
+        floorGuess(f);
+        return f;
+    }
+
+    std::vector<float> d(N), subject, all;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) d[size_t(y) * w + x] = bilinear(nearness, nw, nh, (x + .5f) * nw / w, (y + .5f) * nh / h);
+    for (size_t i = 0; i < N; i += 7) {
+        all.push_back(d[i]);
+        if (f.mask[i] > .9f && sure[i] > .5f) subject.push_back(d[i]);
+    }
+    if (subject.size() < 50) {
+        std::fill(f.mask.begin(), f.mask.end(), 1.f);
+        return f;
+    }
+    auto pct = [](std::vector<float> &v, float q) {
+        auto it = v.begin() + long((v.size() - 1) * q);
+        std::nth_element(v.begin(), it, v.end());
+        return *it;
+    };
+    const float lo = pct(subject, .08f), mid = pct(subject, .5f), hi = pct(subject, .96f), far = pct(all, .02f), top = pct(all, .995f);
+    // Blur follows the difference in nearness. A shallow scene must not be stretched into a deep one.
+    const float span = std::max({mid - far, .3f * (top - far), 1e-4f}), slack = .05f * span;
+    std::vector<float> a, b;
+    guided(I, d, w, h, std::max(2, w / 300), 5e-4f, a, b);
+    for (size_t i = 0; i < N; i++) {
+        float v = a[i] * I[i] + b[i], back = (lo - slack - v) / span, front = .7f * (v - hi - slack) / span;
+        f.defocus[i] = clampf(std::max(back, front), 0, 1);
+        // Kept by the matte but clearly further away: a chair leg or cushion, not the person.
+        float behind = clampf((lo - slack - d[i]) / span, 0, 1);
+        f.mask[i] *= 1 - smooth(.12f, .3f, behind) * (1 - .8f * sure[i]);
+    }
+    // Depth is soft at outlines, which would leave a sharper rim around the person. Fill the rim from beyond it.
+    std::vector<float> rim = f.mask;
+    boxBlur(rim, w, h, std::max(3, w / 130));
+    std::vector<float> g(N), gd(N);
+    for (size_t i = 0; i < N; i++) g[i] = rim[i] < .01f ? 1.f : 1e-4f, gd[i] = g[i] * f.defocus[i];
+    boxBlur(g, w, h, std::max(6, w / 45));
+    boxBlur(gd, w, h, std::max(6, w / 45));
+    for (size_t i = 0; i < N; i++) {
+        float t = smooth(.01f, .06f, rim[i]) * smooth(.01f, .08f, g[i]);
+        f.defocus[i] += t * (gd[i] / g[i] - f.defocus[i]);
+    }
+    return f;
+}
+
+void bokeh(const Image &in, const Focus &focus, float radius, Image &out) {
+    out = in;
+    const int w = in.w, h = in.h, qw = w / 4, qh = h / 4;
+    const size_t N = size_t(qw) * qh;
+    std::vector<float> mask = focus.mask, defocus = focus.defocus;
+    if (focus.w != qw || focus.h != qh) {  // a smaller rendering for the screen
+        mask.resize(N), defocus.resize(N);
+        for (int y = 0; y < qh; y++)
+            for (int x = 0; x < qw; x++) {
+                float gx = (x + .5f) * focus.w / qw, gy = (y + .5f) * focus.h / qh;
+                mask[size_t(y) * qw + x] = bilinear(focus.mask.data(), focus.w, focus.h, gx, gy);
+                defocus[size_t(y) * qw + x] = bilinear(focus.defocus.data(), focus.w, focus.h, gx, gy);
+            }
+    }
+    const float maxR = radius * std::max(qw, qh);
+    if (maxR < .3f) return;
+
     float lin[256];
     for (int i = 0; i < 256; i++) {
         float v = std::pow(i / 255.f, 2.2f);
-        lin[i] = v * (1 + 2.5f * smooth(.82f, 1.f, i / 255.f));
+        lin[i] = v * (1 + 2.f * smooth(.86f, 1.f, i / 255.f));  // bright points bloom, as in a lens
     }
+    static const std::vector<float> inv = [] {
+        std::vector<float> r(4097);
+        int j = 0;
+        auto f = [](float g) { return std::pow(g, 2.2f) * (1 + 2.f * smooth(.86f, 1.f, g)); };
+        for (int i = 0; i <= 4096; i++) {
+            float want = 3.f * (i / 4096.f) * (i / 4096.f);
+            while (j < 8192 && f(j / 8192.f) < want) j++;
+            r[i] = j / 8192.f * 255;
+        }
+        return r;
+    }();
     auto unlin = [](float v) {
-        // Inverse of the curve above through a table.
-        static const std::vector<float> t = [] {
-            std::vector<float> r(4097);
-            int j = 0;
-            auto f = [](float g) { return std::pow(g, 2.2f) * (1 + 2.5f * smooth(.82f, 1.f, g)); };
-            for (int i = 0; i <= 4096; i++) {
-                float want = 3.5f * (i / 4096.f) * (i / 4096.f);
-                while (j < 8192 && f(j / 8192.f) < want) j++;
-                r[i] = j / 8192.f * 255;
-            }
-            return r;
-        }();
-        float g = std::sqrt(clampf(v / 3.5f, 0, 1)) * 4096;
+        float g = std::sqrt(clampf(v / 3.f, 0, 1)) * 4096;
         int i = std::min(4095, int(g));
-        return t[i] + (t[i + 1] - t[i]) * (g - i);
+        return inv[i] + (inv[i + 1] - inv[i]) * (g - i);
     };
 
-    // Prefix sums along rows of premultiplied background R,G,B and weight.
-    std::vector<float> pre(size_t(qw + 1) * qh * 4);
+    std::vector<float> rgb(N * 3);
     parallelRows(qh, 16, [&](int a, int b) {
-        for (int y = a; y < b; y++) {
-            float *p = &pre[size_t(y) * (qw + 1) * 4];
-            double s[4] = {0, 0, 0, 0};
-            p[0] = p[1] = p[2] = p[3] = 0;
+        for (int y = a; y < b; y++)
             for (int x = 0; x < qw; x++) {
                 int Y = 0, V = 0, U = 0;
                 for (int j = 0; j < 4; j++)
@@ -696,50 +1056,92 @@ void bokeh(const Image &in, const std::vector<float> &mask, float strength, int 
                 for (int j = 0; j < 2; j++)
                     for (int i = 0; i < 2; i++) {
                         const uint8_t *c = in.vu() + size_t(2 * y + j) * w + 4 * x + 2 * i;
-                        V += c[0];
-                        U += c[1];
+                        V += c[0], U += c[1];
                     }
-                float yy = Y / 16.f, cr = V / 4.f - 128, cb = U / 4.f - 128;
-                // The weight keeps the person's colours out of the background, which avoids a halo.
-                float m = mask[size_t(y) * qw + x], g = (1 - m) * (1 - m) * (1 - m) + 1e-4f;
-                s[0] += g * lin[u8(yy + 1.402f * cr)];
-                s[1] += g * lin[u8(yy - .344f * cb - .714f * cr)];
-                s[2] += g * lin[u8(yy + 1.772f * cb)];
-                s[3] += g;
-                for (int k = 0; k < 4; k++) p[4 * (x + 1) + k] = float(s[k]);
+                float yy = Y / 16.f, cr = V / 4.f - 128, cb = U / 4.f - 128, *o = &rgb[(size_t(y) * qw + x) * 3];
+                o[0] = lin[u8(yy + 1.402f * cr)], o[1] = lin[u8(yy - .344f * cb - .714f * cr)], o[2] = lin[u8(yy + 1.772f * cb)];
+            }
+    });
+
+    // Layer k is centred on blur radius R[k]; neighbours overlap, so depth stays continuous.
+    constexpr int K = 6;
+    float R[K];
+    for (int k = 0; k < K; k++) R[k] = maxR * std::pow(k / float(K - 1), 1.25f);
+    auto share = [&](float d, int k) {
+        float r = maxR * clampf(d, 0, 1);
+        if (k > 0 && r < R[k]) return clampf((r - R[k - 1]) / (R[k] - R[k - 1]), 0, 1);
+        if (k < K - 1 && r >= R[k]) return clampf((R[k + 1] - r) / (R[k + 1] - R[k]), 0, 1);
+        return 1.f;
+    };
+    std::vector<float> acc(N * 3, 0.f), cover(N, 0.f);  // premultiplied, built from the back forwards
+    std::vector<float> pre(size_t(qw + 1) * qh * 4);
+    for (int k = K - 1; k >= 0; k--) {
+        parallelRows(qh, 16, [&](int a, int b) {
+            for (int y = a; y < b; y++) {
+                float *p = &pre[size_t(y) * (qw + 1) * 4];
+                double s[4] = {0, 0, 0, 0};
+                p[0] = p[1] = p[2] = p[3] = 0;
+                for (int x = 0; x < qw; x++) {
+                    size_t i = size_t(y) * qw + x;
+                    float bg = 1 - mask[i];
+                    float g = share(defocus[i], k) * bg * bg * bg;  // keeps the subject's colours out
+                    for (int c = 0; c < 3; c++) s[c] += g * rgb[i * 3 + c];
+                    s[3] += g;
+                    for (int c = 0; c < 4; c++) p[4 * (x + 1) + c] = float(s[c]);
+                }
+            }
+        });
+        parallelRows(qh, 4, [&](int a, int b) {
+            for (int y = a; y < b; y++)
+                for (int x = 0; x < qw; x++) {
+                    float r = R[k] + .5f, s[4] = {0, 0, 0, 0}, area = 0;
+                    int ir = int(r);
+                    for (int j = -ir; j <= ir; j++) {
+                        int yy = y + j;
+                        if (yy < 0 || yy >= qh) continue;
+                        int hw = int(std::sqrt(std::max(0.f, r * r - j * j)));
+                        int x1 = std::min(qw, x + hw + 1), x0 = std::max(0, x - hw);
+                        const float *p = &pre[size_t(yy) * (qw + 1) * 4], *e = p + 4 * x1, *f = p + 4 * x0;
+                        for (int c = 0; c < 4; c++) s[c] += e[c] - f[c];
+                        area += x1 - x0;
+                    }
+                    float al = clampf(s[3] / area, 0, 1);
+                    size_t i = size_t(y) * qw + x;
+                    for (int c = 0; c < 3; c++) acc[i * 3 + c] = acc[i * 3 + c] * (1 - al) + s[c] / area;
+                    cover[i] = cover[i] * (1 - al) + al;
+                }
+        });
+    }
+    // Areas hidden by the subject have no coverage: borrow from around them for the soft edge.
+    {
+        std::vector<float> f(N), c = cover;
+        const int r = std::max(4, int(maxR));
+        boxBlur(c, qw, qh, r);
+        for (int ch = 0; ch < 3; ch++) {
+            for (size_t i = 0; i < N; i++) f[i] = acc[i * 3 + ch];
+            boxBlur(f, qw, qh, r);
+            for (size_t i = 0; i < N; i++) {
+                float t = smooth(.02f, .25f, cover[i]);
+                acc[i * 3 + ch] = t * acc[i * 3 + ch] / std::max(cover[i], 1e-4f) + (1 - t) * f[i] / std::max(c[i], 1e-4f);
             }
         }
-    });
+    }
+    std::vector<float> bl(N * 3);
+    for (size_t i = 0; i < N; i++) {
+        float r = unlin(acc[i * 3]), g = unlin(acc[i * 3 + 1]), b = unlin(acc[i * 3 + 2]), Y = .299f * r + .587f * g + .114f * b;
+        bl[i * 3] = Y, bl[i * 3 + 1] = (r - Y) * .713f, bl[i * 3 + 2] = (b - Y) * .564f;
+    }
 
-    std::vector<float> bl(size_t(qw) * qh * 3);  // blurred background as Y, Cr, Cb
-    parallelRows(qh, 4, [&](int a, int b) {
-        for (int y = a; y < b; y++)
-            for (int x = 0; x < qw; x++) {
-                float r = radius[rowOf(x, y)] + .5f, s[4] = {0, 0, 0, 0};
-                int ir = int(r);
-                for (int j = -ir; j <= ir; j++) {
-                    int yy = y + j;
-                    if (yy < 0 || yy >= qh) continue;
-                    int hw = int(std::sqrt(r * r - j * j));
-                    const float *p = &pre[size_t(yy) * (qw + 1) * 4];
-                    const float *e = p + 4 * std::min(qw, x + hw + 1), *f = p + 4 * std::max(0, x - hw);
-                    for (int k = 0; k < 4; k++) s[k] += e[k] - f[k];
-                }
-                float R = unlin(s[0] / s[3]), G = unlin(s[1] / s[3]), B = unlin(s[2] / s[3]);
-                float Y = .299f * R + .587f * G + .114f * B;
-                float *o = &bl[(size_t(y) * qw + x) * 3];
-                o[0] = Y;
-                o[1] = (R - Y) * .713f;
-                o[2] = (B - Y) * .564f;
-            }
-    });
-
+    // A real lens leaves the sensor's grain in the blurred areas. Without it they look painted.
+    const float grain = std::min(3.f, .8f * noiseLevel(in) + .35f);
     auto sx = samplers(w, 4, qw);
     parallelRows(h / 2, 8, [&](int a, int b) {
         for (int y = a * 2; y < b * 2; y++) {
             Sampler sy(y, 4, qh);
             const float *m0 = &mask[size_t(sy.x0) * qw], *m1 = &mask[size_t(sy.x1) * qw];
+            const float *e0 = &defocus[size_t(sy.x0) * qw], *e1 = &defocus[size_t(sy.x1) * qw];
             const float *b0 = &bl[size_t(sy.x0) * qw * 3], *b1 = &bl[size_t(sy.x1) * qw * 3];
+            uint32_t seed = uint32_t(y) * 2654435761u + 12345u;
             for (int x = 0; x < w; x++) {
                 const Sampler &q = sx[x];
                 auto bg = [&](int k) {
@@ -747,12 +1149,12 @@ void bokeh(const Image &in, const std::vector<float> &mask, float strength, int 
                     float t1 = b1[3 * q.x0 + k] + (b1[3 * q.x1 + k] - b1[3 * q.x0 + k]) * q.f;
                     return t0 + (t1 - t0) * sy.f;
                 };
-                float keep = lerp2(m0, m1, q, sy.f);
-                float r = radius[rowOf(q.x0, sy.x0)];
-                // Below about one small pixel of blur the full-resolution original is the better picture.
-                keep = std::max(keep, 1 - smooth(.3f, 1.6f, r));
+                float r = maxR * lerp2(e0, e1, q, sy.f);
+                float keep = std::max(lerp2(m0, m1, q, sy.f), 1 - smooth(.25f, 1.3f, r));
+                seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5;
+                float n = (int(seed & 255) + int(seed >> 8 & 255) + int(seed >> 16 & 255) - 382) / 128.f * grain;
                 size_t i = size_t(y) * w + x;
-                out.y()[i] = u8(in.y()[i] * keep + bg(0) * (1 - keep));
+                out.y()[i] = u8(in.y()[i] * keep + (bg(0) + n) * (1 - keep));
                 if (!(y & 1) && !(x & 1)) {
                     size_t c = size_t(y / 2) * w + x;
                     out.vu()[c] = u8(in.vu()[c] * keep + (bg(1) + 128) * (1 - keep));

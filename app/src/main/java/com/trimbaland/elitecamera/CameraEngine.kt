@@ -19,11 +19,13 @@ import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.telephony.TelephonyManager
 import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
 import java.nio.ByteBuffer
+import java.util.Locale
 import java.util.concurrent.Executor
 import kotlin.math.abs
 import kotlin.math.max
@@ -106,6 +108,9 @@ class CameraEngine(
     private var previousSmall: ByteBuffer? = null
     private var previousTime = 0L
     private var dropped = 0
+
+    private val mainsHz = ExposureProgram.mainsHz(
+        context.getSystemService(TelephonyManager::class.java)?.networkCountryIso?.ifEmpty { null } ?: Locale.getDefault().country)
 
     @Volatile var deviceRotation = 0
     @Volatile var bursting = false
@@ -240,9 +245,16 @@ class CameraEngine(
         if (1 in (cc[CC.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION] ?: intArrayOf()))
             set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
         set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
-        set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
-        set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+        // The phone's own quick clean-up turns grain into worm shapes that nothing can undo. Ask for as little
+        // as possible: merging and denoising afterwards does a better job on honest grain.
+        val nr = cc[CC.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES] ?: intArrayOf()
+        listOf(CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL, CaptureRequest.NOISE_REDUCTION_MODE_OFF, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+            .firstOrNull { it in nr }?.let { set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
+        if (CaptureRequest.EDGE_MODE_OFF in (cc[CC.EDGE_AVAILABLE_EDGE_MODES] ?: intArrayOf()))
+            set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
     }
+
+    private fun program() = ExposureProgram.choose(meter.total, hold.value, limits, mainsHz)
 
     private fun submit() {
         val s = session ?: return
@@ -256,7 +268,7 @@ class CameraEngine(
             if ((cc[CC.CONTROL_MAX_REGIONS_AF] ?: 0) > 0)
                 b.set(CaptureRequest.CONTROL_AF_REGIONS, region?.let { arrayOf(MeteringRectangle(toActive(it), 1000)) })
             if (manual) {
-                val e = ExposureProgram.choose(meter.total, hold.value, limits)
+                val e = program()
                 applied = e
                 appliedAt = System.nanoTime() + clockOffset
                 val sensor = min(e.iso, sensorIsoMax)
@@ -340,7 +352,7 @@ class CameraEngine(
                 if (x in s.l..s.r && y in s.t..s.b) 4f else 1f
             }, e.total)
             checkManual(f, e)
-            val want = ExposureProgram.choose(meter.total, hold.value, limits)
+            val want = program()
             val now = applied
             if (now == null || want.seconds / now.seconds !in .93..1.07 || want.iso / now.iso.toDouble() !in .93..1.07 || regionMoved()) submit()
         } else if (regionMoved()) submit()
@@ -467,7 +479,7 @@ class CameraEngine(
     /** Plain-text report of what this phone offers, for tuning. Contains no pictures or location. */
     fun report(done: (String) -> Unit) = handler.post {
         val s = StringBuilder("Elite Camera report\n${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}, ${android.os.Build.HARDWARE}\n")
-        s.append("now: frames $yuv every ${frameNs / 1_000_000}ms, manual $manual, zoom $zoom, dropped $dropped, limits $limits\nlast shot: $lastShotNote\n")
+        s.append("now: frames $yuv every ${frameNs / 1_000_000}ms, manual $manual, mains $mainsHz, zoom $zoom, dropped $dropped, limits $limits\nlast shot: $lastShotNote\n")
         for (id in manager.cameraIdList) runCatching {
             val c = manager.getCameraCharacteristics(id)
             val m = c[CC.SCALER_STREAM_CONFIGURATION_MAP]
@@ -477,7 +489,7 @@ class CameraEngine(
             s.append(" faces ${c[CC.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES]?.toList()} af regions ${c[CC.CONTROL_MAX_REGIONS_AF]} fps ${c[CC.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES]?.toList()}\n")
             for (f in listOf(ImageFormat.RAW_SENSOR, ImageFormat.RAW10, ImageFormat.RAW12, ImageFormat.YCBCR_P010))
                 m?.getOutputSizes(f)?.take(3)?.forEach { z -> s.append(" format $f $z ${m.getOutputMinFrameDuration(f, z) / 1_000_000}ms\n") }
-            s.append(" raw streams ${c[CC.REQUEST_MAX_NUM_OUTPUT_RAW]} bayer ${c[CC.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT]} white ${c[CC.SENSOR_INFO_WHITE_LEVEL]} sync ${c[CC.SYNC_MAX_LATENCY]}\n")
+            s.append(" noise modes ${c[CC.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES]?.toList()} edge ${c[CC.EDGE_AVAILABLE_EDGE_MODES]?.toList()}\n raw streams ${c[CC.REQUEST_MAX_NUM_OUTPUT_RAW]} bayer ${c[CC.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT]} white ${c[CC.SENSOR_INFO_WHITE_LEVEL]} sync ${c[CC.SYNC_MAX_LATENCY]}\n")
             m?.getOutputSizes(ImageFormat.YUV_420_888)?.take(6)?.forEach { z -> s.append(" yuv $z ${m.getOutputMinFrameDuration(ImageFormat.YUV_420_888, z) / 1_000_000}ms\n") }
         }
         done(s.toString())

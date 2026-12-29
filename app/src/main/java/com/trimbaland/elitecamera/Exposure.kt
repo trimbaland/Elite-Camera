@@ -21,46 +21,58 @@ enum class Freeze { FROZEN, FAIR, NEEDS_LIGHT }
  * Noise can be cleaned up by merging frames afterwards. Motion blur cannot.
  */
 object ExposureProgram {
-    /** Largest smear, in full-size pixels, that still looks crisp when the photo fills a screen. */
-    const val SMEAR_PX = 4.0
+    /** Largest smear, in full-size pixels, that still looks crisp when the photo fills a phone screen. */
+    private const val SMEAR_DAY = 4.0
+    private const val SMEAR_LAMP = 8.0
     private const val CHEAP_ISO = 200
-    private const val CLEAN_ISO = 1600
 
-    /** Slowest shutter that freezes a subject crossing the picture at [speed] pixels a second. */
-    fun wanted(speed: Double): Double = (SMEAR_PX / max(speed, 1.0)).coerceIn(1 / 2000.0, 1 / 250.0)
+    /**
+     * [mainsHz] is the local mains frequency. Lamps pulse at twice that, so indoors any exposure that is not a
+     * whole number of pulses flickers. One pulse, 1/100 s in Europe, also gathers four times the light of 1/400.
+     */
+    fun choose(total: Double, speed: Double, lim: SensorLimits, mainsHz: Int): Exposure {
+        val pulse = 0.5 / mainsHz
+        val s = if (iso(total, pulse) < LAMP_ISO) daylight(total, speed, lim) else lamplight(total, speed, lim, pulse)
+        val t = s.coerceIn(lim.shortest, lim.longest)
+        return Exposure(t, iso(total, t).coerceIn(lim.isoMin.toDouble(), lim.isoMax.toDouble()).toInt())
+    }
 
-    fun choose(total: Double, speed: Double, lim: SensorLimits): Exposure {
-        val want = wanted(speed)
-        val moving = speed > MOVING
+    private fun daylight(total: Double, speed: Double, lim: SensorLimits): Double {
+        val want = (SMEAR_DAY / max(speed, 1.0)).coerceIn(1 / 2000.0, 1 / 250.0)
         // Plenty of light: go faster than needed, because children start running without notice.
-        var s = min(want, max(total * 100 / CHEAP_ISO, 1 / 2000.0))
-        // Getting grainy: give back some speed, but never below what a moving child can stand.
-        if (iso(total, s) > CLEAN_ISO) s = max(s, min(total * 100 / CLEAN_ISO, if (moving) max(want, 1 / 400.0) else 1 / 125.0))
-        // At the sensor's limit: slow down only as far as the picture stays usable.
-        if (iso(total, s) > lim.isoMax) s = max(s, min(total * 100 / lim.isoMax, if (moving) 1 / 200.0 else 1 / 60.0))
-        // Very bright: ISO is already at its floor, so shorten further.
-        if (iso(total, s) < lim.isoMin) s = total * 100 / lim.isoMin
-        s = s.coerceIn(lim.shortest, lim.longest)
-        return Exposure(s, iso(total, s).coerceIn(lim.isoMin.toDouble(), lim.isoMax.toDouble()).toInt())
+        val s = min(want, max(total * 100 / CHEAP_ISO, 1 / 2000.0))
+        return if (iso(total, s) < lim.isoMin) total * 100 / lim.isoMin else s
+    }
+
+    private fun lamplight(total: Double, speed: Double, lim: SensorLimits, pulse: Double): Double {
+        // Too dark for one pulse and nobody moving much: take two.
+        if (iso(total, pulse) > 2000 && speed < 350) return 2 * pulse
+        if (speed <= SMEAR_LAMP / pulse * 1.15) return pulse
+        val want = (SMEAR_LAMP / speed).coerceIn(1 / 500.0, pulse)
+        return max(want, min(pulse, total * 100 / lim.isoMax))
     }
 
     private fun iso(total: Double, s: Double) = total * 100 / s
 
     fun rate(e: Exposure, speed: Double): Freeze {
-        val smear = e.seconds * max(speed, 1000.0) // assume at least a gentle toddle
-        return if (smear <= 4.5) Freeze.FROZEN else if (smear <= 9) Freeze.FAIR else Freeze.NEEDS_LIGHT
+        val smear = e.seconds * max(speed, 300.0)
+        return if (smear <= 10) Freeze.FROZEN else if (smear <= 20) Freeze.FAIR else Freeze.NEEDS_LIGHT
     }
 
     /** Frames to average. Bright scenes are clean already and are best left as shot. */
     fun mergeCount(iso: Int, burst: Boolean) = when {
-        iso <= 160 -> 1
-        burst -> if (iso <= 500) 1 else 2
-        iso <= 500 -> 3
-        iso <= 1200 -> 4
-        else -> 6
+        iso <= 100 -> 1
+        burst -> 3
+        iso <= 400 -> 3
+        iso <= 1000 -> 5
+        else -> 7
     }
 
-    const val MOVING = 500.0
+    private const val LAMP_ISO = 80
+
+    /** Lands where mains runs at 60 Hz. Everywhere else is 50. */
+    private val SIXTY = "US CA MX GT BZ SV HN NI CR PA CU DO HT PR BS BM VI KY TC CO VE EC PE BR SR GY KR PH TW SA GU LR".split(" ").toSet()
+    fun mainsHz(country: String) = if (country.uppercase() in SIXTY) 60 else 50
 }
 
 /**
@@ -90,7 +102,7 @@ class Meter(start: Double) {
     }
 
     companion object {
-        const val TARGET = 0.19
+        const val TARGET = 0.21
         private val LINEAR = DoubleArray(256) { (it / 255.0).pow(2.2) }
     }
 }

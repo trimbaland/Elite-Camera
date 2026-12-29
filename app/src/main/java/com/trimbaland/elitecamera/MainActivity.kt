@@ -3,7 +3,6 @@ package com.trimbaland.elitecamera
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
@@ -44,12 +43,9 @@ class MainActivity : ComponentActivity() {
     private var allowed by mutableStateOf(false)
     private var reviewing by mutableStateOf(false)
     private var settings by mutableStateOf(false)
-    private var finish by mutableStateOf(Finish(.6f, .55f))
     private var photos by mutableStateOf(listOf<Photo>())
     private var index by mutableIntStateOf(0)
     private var review by mutableStateOf(ReviewUi())
-    private var original: Bitmap? = null
-    private var edited: Bitmap? = null
     private var previewTicket = 0
 
     private var holder: SurfaceHolder? = null
@@ -63,8 +59,7 @@ class MainActivity : ComponentActivity() {
         val dark = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         enableEdgeToEdge(dark, dark)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        finish = Finish(prefs.getFloat("blur", .6f), prefs.getFloat("colour", .55f))
-        ui = ui.copy(blur = prefs.getBoolean("blurOn", true))
+        ui = ui.copy(depth = prefs.getBoolean("blurOn", true))
         engine = CameraEngine(this, { l -> runOnUiThread { showLive(l) } }, ::develop, { p -> runOnUiThread { ui = ui.copy(problem = p) } })
         engine.roomForMore = lab::hasRoom
         tilt = object : OrientationEventListener(this) {
@@ -89,9 +84,9 @@ class MainActivity : ComponentActivity() {
         if (!allowed) return NeedsCamera()
         val act = remember {
             CameraActions(press = ::press, holdStart = { engine.bursting = true }, holdEnd = { engine.bursting = false }, zoom = ::zoomTo,
-                focus = { x, y -> engine.tapFocus(x, y) }, toggleBlur = {
-                    ui = ui.copy(blur = !ui.blur)
-                    prefs.edit().putBoolean("blurOn", ui.blur).apply()
+                focus = { x, y -> engine.tapFocus(x, y) }, toggleDepth = {
+                    ui = ui.copy(depth = !ui.depth)
+                    prefs.edit().putBoolean("blurOn", ui.depth).apply()
                 }, flip = {
                     front = !front
                     ui = ui.copy(zoom = 1f, live = LiveInfo())
@@ -101,11 +96,11 @@ class MainActivity : ComponentActivity() {
         CameraScreen(ui, act) { m -> Viewfinder(m) }
         if (settings) {
             BackHandler { settings = false }
-            SettingsPanel(finish, { f -> finish = f; prefs.edit().putFloat("blur", f.blur).putFloat("colour", f.colour).apply() }, ::shareReport) { settings = false }
+            MorePanel(::shareReport) { settings = false }
         }
         if (reviewing) {
-            BackHandler { reviewing = false }
-            ReviewScreen(review, remember { ReviewActions({ reviewing = false }, { f -> review = review.copy(finish = f, changed = f != photos[index].finish) }, ::rerender, ::saveEdit, ::share, ::delete, ::compare, ::step) })
+            BackHandler { if (review.adjusting) load() else reviewing = false }
+            ReviewScreen(review, remember { ReviewActions({ reviewing = false }, { f -> review = review.copy(finish = f) }, ::rerender, { review = review.copy(adjusting = true) }, ::saveEdit, ::share, ::delete, ::step) })
         }
     }
 
@@ -162,7 +157,7 @@ class MainActivity : ComponentActivity() {
 
     /** Called on the camera thread. */
     private fun develop(shot: Shot) {
-        val f = Finish(if (ui.blur) finish.blur else 0f, finish.colour)
+        val f = Finish(if (ui.depth) .5f else 0f, .5f)
         lab.develop(shot, f) { result ->
             runOnUiThread {
                 result.onSuccess { p -> photos = listOf(p) + photos.take(PhotoLab.KEEP - 1); if (reviewing) index++; showThumb(p) }
@@ -182,37 +177,30 @@ class MainActivity : ComponentActivity() {
 
     private fun load() {
         val p = photos.getOrNull(index) ?: run { reviewing = false; return }
-        original = null
-        edited = null
-        review = ReviewUi(null, p.finish, p.hasPerson, position = "${index + 1} of ${photos.size}")
+        review = ReviewUi(null, p.finish, p.hasPerson)
         rerender()
-        lab.preview(p, null, 2) { b -> runOnUiThread { if (photos.getOrNull(index) == p) original = b } }
     }
 
     private fun rerender() {
         val p = photos.getOrNull(index) ?: return
         val ticket = ++previewTicket
         lab.preview(p, review.finish, 2) { b ->
-            runOnUiThread { if (b != null && ticket == previewTicket) { edited = b; if (!review.comparing) review = review.copy(image = b.asImageBitmap()) } }
+            runOnUiThread { if (b != null && ticket == previewTicket) review = review.copy(image = b.asImageBitmap()) }
         }
-    }
-
-    private fun compare(on: Boolean) {
-        val b = (if (on) original else edited) ?: return
-        if (on != review.comparing) review = review.copy(comparing = on, image = b.asImageBitmap())
     }
 
     private fun step(by: Int) {
         val n = index + by
-        if (n in photos.indices && !review.busy) { index = n; load() }
+        if (n in photos.indices && !review.adjusting) { index = n; load() }
     }
 
     private fun saveEdit() {
         val p = photos.getOrNull(index) ?: return
+        if (review.finish == p.finish) { review = review.copy(adjusting = false); return }
         review = review.copy(busy = true)
         lab.update(p, review.finish) { r ->
             runOnUiThread {
-                r.onSuccess { q -> photos = photos.map { if (it.dir == p.dir) q else it }; review = review.copy(busy = false, changed = false); if (photos.firstOrNull() == q) showThumb(q) }
+                r.onSuccess { q -> photos = photos.map { if (it.dir == p.dir) q else it }; review = review.copy(busy = false, adjusting = false); if (photos.firstOrNull() == q) showThumb(q) }
                     .onFailure { review = review.copy(busy = false) }
             }
         }

@@ -49,17 +49,22 @@ class ScreensTest {
     }
 
     @Test fun dimLight() {
-        camera(CameraUi(LiveInfo(Exposure(1 / 200.0, 3200), Freeze.NEEDS_LIGHT), blur = false, saving = 3, thumb = sample))
+        camera(CameraUi(LiveInfo(Exposure(1 / 200.0, 3200), Freeze.NEEDS_LIGHT), depth = false, saving = 3, thumb = sample))
         shot("dim")
     }
 
     @Test fun reviewScreen() {
-        rule.setContent { ReviewScreen(ReviewUi(sample, changed = true, position = "1 of 24"), ReviewActions()) }
+        rule.setContent { ReviewScreen(ReviewUi(sample), ReviewActions()) }
         shot("review")
     }
 
+    @Test fun adjusting() {
+        rule.setContent { ReviewScreen(ReviewUi(sample, adjusting = true), ReviewActions()) }
+        shot("adjust")
+    }
+
     @Test fun settings() {
-        rule.setContent { SettingsPanel(Finish(.6f, .55f), {}, {}, {}) }
+        rule.setContent { MorePanel({}, {}) }
         shot("settings")
     }
 

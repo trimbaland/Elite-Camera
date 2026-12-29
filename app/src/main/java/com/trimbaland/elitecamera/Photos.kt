@@ -5,7 +5,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
-import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.YuvImage
 import android.net.Uri
@@ -14,77 +13,32 @@ import android.provider.MediaStore
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
 import org.json.JSONObject
-import org.tensorflow.lite.Interpreter
 import java.io.File
-import java.io.FileInputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.channels.FileChannel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.exp
 
-/** The two choices offered to the person. 0..1 each. */
+/** Optional adjustments. 0.5 is what the app chose for the photo, 0 is none. */
 data class Finish(val blur: Float, val colour: Float)
 
 /** One photo: an untouched original kept in the app, and the finished picture in the gallery. */
 data class Photo(
-    val dir: File, val uri: Uri, val rotation: Int, val iso: Int, val seconds: Double, val focal: Float,
+    val dir: File, val uri: Uri,
+    /** Clockwise turn that makes [original] upright. Only photos from version 0.1 need one. */
+    val rotation: Int, val iso: Int, val seconds: Double, val focal: Float,
     val aperture: Float, val time: Long, val hasPerson: Boolean, val finish: Finish,
+    /** Chosen by the app: subject brightening, and blur as a share of the picture's long side. */
+    val lift: Float = 1f, val radius: Float = 0f,
 ) {
     val original get() = File(dir, "original.jpg")
-    val mask get() = File(dir, "mask.bin")
-}
-
-/** Finds people (and in practice pets) with Google's MediaPipe multiclass selfie model, on the phone. */
-class PersonFinder(context: Context) {
-    private val net = context.assets.openFd("selfie_multiclass_256x256.tflite").use { fd ->
-        FileInputStream(fd.fileDescriptor).channel.use { ch ->
-            Interpreter(ch.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength), Interpreter.Options().setNumThreads(4))
-        }
-    }
-    private val input = floats(N * N * 3)
-    private val output = floats(N * N * CLASSES)
-
-    /** Chance that each upright pixel belongs to a person, N x N. */
-    fun find(image: Long, rotation: Int): FloatArray {
-        input.rewind(); output.rewind()
-        Native.segInput(image, rotation, input, N)
-        net.run(input, output)
-        output.rewind()
-        val o = output.asFloatBuffer()
-        val v = FloatArray(CLASSES)
-        return FloatArray(N * N) {
-            o.get(v)
-            val m = v.max()
-            1 - exp(v[0] - m) / v.fold(0f) { s, x -> s + exp(x - m) }
-        }
-    }
-
-    companion object {
-        const val N = 256
-        private const val CLASSES = 6
-        fun floats(n: Int): ByteBuffer = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder())
-
-        /** Turns an upright mask to lie the way the sensor saw it. */
-        fun toSensor(mask: ByteArray, rotation: Int): ByteBuffer {
-            val out = floats(N * N)
-            for (y in 0 until N) for (x in 0 until N) {
-                val (ux, uy) = Geometry.toUpright((x + .5f) / N, (y + .5f) / N, rotation)
-                out.putFloat((mask[(uy * N).toInt().coerceIn(0, N - 1) * N + (ux * N).toInt().coerceIn(0, N - 1)].toInt() and 255) / 255f)
-            }
-            out.rewind()
-            return out
-        }
-    }
+    val focus get() = File(dir, "focus.bin")
 }
 
 class PhotoLab(private val context: Context) {
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "lab") }
-    private val finder by lazy { PersonFinder(context) }
+    private val vision = Vision(context)
     private val root = File(context.filesDir, "shots").apply { mkdirs() }
     private val heldFrames = AtomicInteger()
     val waiting = AtomicInteger()
@@ -105,32 +59,40 @@ class PhotoLab(private val context: Context) {
 
     private fun developNow(shot: Shot, finish: Finish): Photo {
         val merged = try {
+            if (shot.frames.size > 2) Native.deflicker(shot.frames)
             if (shot.frames.size > 1) Native.merge(shot.frames, 0) else shot.frames[0]
         } finally {
             if (shot.frames.size > 1) shot.frames.forEach(Native::free)
         }
-        try {
-            val dir = File(root, "%d-%d".format(shot.wallTime, System.nanoTime() % 100000)).apply { mkdirs() }
-            // The untouched original is on disk before anything clever happens to it.
-            File(dir, "original.jpg").outputStream().use { writeJpeg(merged, 97, it) }
-            val rough = Photo(dir, Uri.EMPTY, shot.rotation, shot.exposure.iso, shot.exposure.seconds, shot.focalMm, shot.aperture, shot.wallTime, false, finish)
-            save(rough) // enough for rescue() to finish the job if the app is closed before the end
-            return complete(merged, rough)
+        val upright = try {
+            Native.denoise(merged, 1f)
+            Native.rotate(merged, shot.rotation)
         } finally {
             Native.free(merged)
         }
+        try {
+            val dir = File(root, "%d-%d".format(shot.wallTime, System.nanoTime() % 100000)).apply { mkdirs() }
+            // The untouched original is on disk before anything clever happens to it.
+            File(dir, "original.jpg").outputStream().use { writeJpeg(upright, 97, it) }
+            val rough = Photo(dir, Uri.EMPTY, 0, shot.exposure.iso, shot.exposure.seconds, shot.focalMm, shot.aperture, shot.wallTime, false, finish)
+            save(rough) // enough for rescue() to finish the job if the app is closed before the end
+            return complete(upright, rough)
+        } finally {
+            Native.free(upright)
+        }
     }
 
-    private fun complete(merged: Long, rough: Photo): Photo {
-        val dir = rough.dir
-        val finish = rough.finish
-        val mask = runCatching { finder.find(merged, rough.rotation) }.onFailure { Log.e("EliteCamera", "mask", it) }.getOrNull()
+    /** [upright] is the original, turned the right way up. */
+    private fun complete(upright: Long, rough: Photo): Photo {
+        val found = runCatching { vision.find(upright) }.onFailure { Log.e("EliteCamera", "people", it) }.getOrNull()
+        val mask = found?.mask
         val share = mask?.count { it > .6f }?.div(mask.size.toFloat()) ?: 0f
+        val unsure = mask?.count { it in .25f.. .75f }?.div(mask.size * share + 1f) ?: 1f
         // Nobody found, or the whole frame claimed: a blur would be a guess, so leave the photo alone.
-        val person = share in .006f..0.93f
-        if (person) File(dir, "mask.bin").writeBytes(ByteArray(mask!!.size) { (mask[it] * 255).toInt().toByte() })
-        val draft = rough.copy(hasPerson = person)
-        val out = render(merged, draft, finish)
+        val person = share in .012f..0.9f
+        if (person) rough.focus.writeBytes(vision.focus(upright, found!!))
+        val draft = rough.copy(hasPerson = person, lift = lift(found?.faceLuma), radius = if (person) radius(share, unsure) else 0f)
+        val out = render(upright, draft, rough.finish)
         val photo = try { draft.copy(uri = publish(out, draft, null)) } finally { Native.free(out) }
         save(photo)
         prune()
@@ -141,34 +103,53 @@ class PhotoLab(private val context: Context) {
     fun rescue(done: (Photo) -> Unit) = worker.execute {
         dirs().mapNotNull(::load).filter { it.uri == Uri.EMPTY }.forEach { p ->
             runCatching {
-                val bmp = BitmapFactory.decodeFile(p.original.path)
-                val src = Native.fromBitmap(bmp).also { bmp.recycle() }
+                val src = open(p)
                 try { complete(src, p) } finally { Native.free(src) }
             }.onSuccess(done).onFailure { Log.e("EliteCamera", "rescue", it) }
         }
     }
 
+    /** The stored original, upright. The caller frees it. */
+    private fun open(p: Photo, sample: Int = 1): Long {
+        val bmp = checkNotNull(BitmapFactory.decodeFile(p.original.path, BitmapFactory.Options().apply { inSampleSize = sample })) { "original missing" }
+        val src = Native.fromBitmap(bmp).also { bmp.recycle() }
+        return if (p.rotation == 0) src else Native.rotate(src, p.rotation).also { Native.free(src) }
+    }
+
+    /** Faces that came out dark are lifted, but only so far: skin is meant to differ between people. */
+    private fun lift(face: Float?): Float {
+        val x = face ?: return 1.12f
+        val goal = .6f
+        return (goal * (1 - x) / (x * (1 - goal))).coerceIn(1f, 1.45f)
+    }
+
+    /** Closer portraits get more blur, as with a real lens. An uncertain outline gets less, where faults would show. */
+    private fun radius(share: Float, unsure: Float): Float {
+        val near = ((share - .03f) / .3f).coerceIn(0f, 1f)
+        return (.007f + .008f * near) * (1 - .6f * ((unsure - .12f) / .3f).coerceIn(0f, 1f))
+    }
+
     /** Applies colour and blur to a copy. The caller frees the result. */
     private fun render(source: Long, p: Photo, f: Finish): Long {
         val copy = Native.merge(longArrayOf(source), 0)
-        val c = f.colour
-        val noisy = ((p.iso - 200) / 2400f).coerceIn(0f, 1f)
-        Native.finish(copy, (.18f + .24f * c) * (1 - .3f * noisy), .44f * c, .8f * c, .18f * c, .75f - .35f * noisy, .3f + .6f * noisy)
+        val c = f.colour * 2
+        Native.finish(copy, .25f * c, .22f * c, .45f * c, .6f, .5f * minOf(1f, c), 1 + (p.lift - 1) * minOf(1f, c))
         if (!p.hasPerson || f.blur < .02f) return copy
-        val mask = PersonFinder.toSensor(p.mask.readBytes(), p.rotation)
-        return Native.bokeh(copy, mask, PersonFinder.N, PersonFinder.N, f.blur, p.rotation).also { Native.free(copy) }
+        // Photos from version 0.1 have no focus data yet.
+        if (!p.focus.exists()) p.focus.writeBytes(vision.focus(source, vision.find(source)))
+        val out = Native.bokeh(copy, p.focus.readBytes(), p.radius * f.blur * 2)
+        return if (out == 0L) copy else out.also { Native.free(copy) }
     }
 
     /** Upright picture for the screen. A null [finish] shows the untouched original. */
     fun preview(p: Photo, finish: Finish?, sample: Int, done: (Bitmap?) -> Unit) = worker.execute {
         done(runCatching {
-            val bmp = BitmapFactory.decodeFile(p.original.path, BitmapFactory.Options().apply { inSampleSize = sample })
-            val src = Native.fromBitmap(bmp).also { bmp.recycle() }
+            val src = open(p, sample)
             val out = if (finish == null) src else render(src, p, finish).also { Native.free(src) }
             val b = Bitmap.createBitmap(Native.width(out), Native.height(out), Bitmap.Config.ARGB_8888)
             Native.toBitmap(out, b)
             Native.free(out)
-            if (p.rotation == 0) b else Bitmap.createBitmap(b, 0, 0, b.width, b.height, Matrix().apply { postRotate(p.rotation.toFloat()) }, true)
+            b
         }.onFailure { Log.e("EliteCamera", "preview", it) }.getOrNull())
     }
 
@@ -177,8 +158,7 @@ class PhotoLab(private val context: Context) {
         waiting.incrementAndGet()
         worker.execute {
             done(runCatching {
-                val bmp = BitmapFactory.decodeFile(p.original.path)
-                val src = Native.fromBitmap(bmp).also { bmp.recycle() }
+                val src = open(p)
                 val out = try { render(src, p, finish) } finally { Native.free(src) }
                 val uri = try { publish(out, p, p.uri) } finally { Native.free(out) }
                 p.copy(uri = uri, finish = finish).also(::save)
@@ -212,7 +192,7 @@ class PhotoLab(private val context: Context) {
         try {
             tmp.outputStream().use { writeJpeg(image, 95, it) }
             ExifInterface(tmp).apply {
-                setAttribute(ExifInterface.TAG_ORIENTATION, when (p.rotation) { 90 -> "6"; 180 -> "3"; 270 -> "8"; else -> "1" })
+                setAttribute(ExifInterface.TAG_ORIENTATION, "1")
                 setAttribute(ExifInterface.TAG_MAKE, android.os.Build.MANUFACTURER)
                 setAttribute(ExifInterface.TAG_MODEL, android.os.Build.MODEL)
                 setAttribute(ExifInterface.TAG_SOFTWARE, "Elite Camera")
@@ -249,12 +229,14 @@ class PhotoLab(private val context: Context) {
         put("uri", p.uri.toString()); put("rotation", p.rotation); put("iso", p.iso); put("seconds", p.seconds)
         put("focal", p.focal.toDouble()); put("aperture", p.aperture.toDouble()); put("time", p.time); put("person", p.hasPerson)
         put("blur", p.finish.blur.toDouble()); put("colour", p.finish.colour.toDouble())
+        put("lift", p.lift.toDouble()); put("radius", p.radius.toDouble())
     }.toString())
 
     private fun load(dir: File): Photo? = runCatching {
         val j = JSONObject(File(dir, "info.json").readText())
         Photo(dir, Uri.parse(j.getString("uri")), j.getInt("rotation"), j.getInt("iso"), j.getDouble("seconds"), j.getDouble("focal").toFloat(),
-            j.getDouble("aperture").toFloat(), j.getLong("time"), j.getBoolean("person"), Finish(j.getDouble("blur").toFloat(), j.getDouble("colour").toFloat()))
+            j.getDouble("aperture").toFloat(), j.getLong("time"), j.getBoolean("person"), Finish(j.getDouble("blur").toFloat(), j.getDouble("colour").toFloat()),
+            j.optDouble("lift", 1.1).toFloat(), j.optDouble("radius", .01).toFloat())
     }.getOrNull()
 
     companion object { const val KEEP = 60 }

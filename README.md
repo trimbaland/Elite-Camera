@@ -4,15 +4,17 @@ An Android camera for photographing small children who will not stay still. Buil
 
 ## How it differs from a stock camera
 
-1. **Shutter speed comes first.** The app sets exposure itself. It measures how fast the subject crosses the
-   picture and picks the shutter speed that freezes it, usually 1/500 to 1/2000 s. ISO follows.
-2. **No shutter delay.** Ten full-size frames (a third of a second) are always in memory. The shutter picks the
-   sharpest one around the moment that was on screen when the finger moved.
-3. **Noise is removed by merging, not smearing.** Up to six neighbouring frames are aligned and averaged.
-   Areas that moved differently are left out, so there are no ghosts.
-4. **Depth of field that follows the floor.** People are cut out by an on-device model. Blur grows with distance
-   from the subject's feet, and bright points bloom into discs. The untouched original is kept, so blur and
-   colour can be changed after the shot.
+1. **Exposure is chosen for the moment.** The app measures how fast the subject crosses the picture. Movement gets
+   the shutter speed that freezes it. A still subject indoors gets a longer exposure matched to the pulse of mains
+   lighting, which means far less grain and no flicker bands.
+2. **No shutter delay.** Ten full-size frames are always in memory. The shutter picks the sharpest one around the
+   moment that was on screen when the finger moved.
+3. **Grain is removed by merging, not smearing.** Neighbouring frames have lamp flicker evened out, are aligned and
+   averaged. Areas that moved differently are left out, so there are no ghosts.
+4. **Depth of field from real depth.** On-device models find people, trace their outline down to the hair, and
+   estimate how far away everything is. Blur grows with distance as in a lens, and bright points bloom into discs.
+5. **Nothing to review.** Photos are finished in the background and go straight to the gallery. The untouched
+   original is kept, so blur and colour can still be changed.
 
 The app has no internet permission. The last 60 originals stay in app storage. Finished photos go to
 `DCIM/Elite Camera`.
@@ -21,10 +23,11 @@ The app has no internet permission. The last 60 originals stay in app storage. F
 
 | Where | What |
 |---|---|
-| `app/src/main/cpp/core.cpp` | Sharpness, motion, frame merge, colour, mask refinement, blur. No Android code. |
+| `app/src/main/cpp/core.cpp` | Sharpness, motion, flicker, frame merge, noise, colour, focus map, blur. No Android code. |
 | `Exposure.kt` | Shutter and ISO choice, light meter, frame choice. Pure logic. |
 | `CameraEngine.kt` | Camera2 session, frame ring, focus on faces, presses and bursts |
-| `Photos.kt` | Person mask, rendering, gallery, stored originals |
+| `Vision.kt` | The three on-device models |
+| `Photos.kt` | Finishing, gallery, stored originals |
 | `CameraScreen.kt`, `MainActivity.kt` | Screens |
 
 ## Build and test
@@ -42,4 +45,8 @@ written to `app/build/screens`; set `SAMPLE_PHOTO` to fill the viewfinder. For s
 
 ## Credits
 
-Person model: MediaPipe SelfieMulticlass (256x256) by Google.
+All models run on the phone and are under the Apache License 2.0.
+
+- People: MediaPipe SelfieMulticlass (256x256) by Google
+- Outline: MODNet by Zhanghan Ke and others
+- Depth: Depth Anything V2 Small by Lihe Yang and others

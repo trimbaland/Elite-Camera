@@ -38,29 +38,70 @@ FN(jlong, merge)(JNIEnv *e, jobject, jlongArray hs, jint ref) {
     merge(f, ref, *o);
     return handle(o);
 }
-FN(void, finish)(JNIEnv *, jobject, jlong h, jfloat sh, jfloat co, jfloat vi, jfloat wa, jfloat se, jfloat nr) {
-    finish(*img(h), {sh, co, vi, wa, se, nr});
+FN(void, finish)(JNIEnv *, jobject, jlong h, jfloat sh, jfloat co, jfloat vi, jfloat se, jfloat ne, jfloat br) {
+    finish(*img(h), {sh, co, vi, se, ne, br});
 }
-FN(jlong, bokeh)(JNIEnv *e, jobject, jlong h, jobject mask, jint mw, jint mh, jfloat strength, jint down) {
+FN(void, denoise)(JNIEnv *, jobject, jlong h, jfloat s) { denoise(*img(h), s); }
+FN(jfloat, deflicker)(JNIEnv *e, jobject, jlongArray hs) {
+    std::vector<jlong> h(e->GetArrayLength(hs));
+    e->GetLongArrayRegion(hs, 0, jsize(h.size()), h.data());
+    std::vector<Image *> f;
+    for (jlong x : h) f.push_back(img(x));
+    return deflicker(f);
+}
+FN(jlong, rotate)(JNIEnv *, jobject, jlong h, jint degrees) { return handle(new Image(rotated(*img(h), degrees))); }
+
+/** Result: grid width and height as 32-bit numbers, then sharpness mask and defocus as bytes. */
+FN(jbyteArray, focus)(JNIEnv *e, jobject, jlong h, jobject people, jint pn, jobject matte, jint mn, jfloatArray crop, jobject depth, jint dw, jint dh) {
+    float c[4];
+    e->GetFloatArrayRegion(crop, 0, 4, c);
+    Patch all{buf<float>(e, people), pn, 0, 0, 1, 1}, fine{buf<float>(e, matte), mn, c[0], c[1], c[2], c[3]};
+    Focus f = focusMap(*img(h), all, fine, depth ? buf<float>(e, depth) : nullptr, dw, dh);
+    const size_t N = f.mask.size();
+    std::vector<uint8_t> o(8 + 2 * N);
+    std::memcpy(o.data(), &f.w, 4), std::memcpy(o.data() + 4, &f.h, 4);
+    for (size_t i = 0; i < N; i++) {
+        o[8 + i] = uint8_t(f.mask[i] * 255 + .5f);
+        o[8 + N + i] = uint8_t(f.defocus[i] * 255 + .5f);
+    }
+    auto r = e->NewByteArray(jsize(o.size()));
+    if (r) e->SetByteArrayRegion(r, 0, jsize(o.size()), reinterpret_cast<const jbyte *>(o.data()));
+    return r;
+}
+/** Returns 0 if the focus data is damaged. */
+FN(jlong, bokeh)(JNIEnv *e, jobject, jlong h, jbyteArray focus, jfloat radius) {
+    std::vector<uint8_t> d(e->GetArrayLength(focus));
+    e->GetByteArrayRegion(focus, 0, jsize(d.size()), reinterpret_cast<jbyte *>(d.data()));
+    Focus f;
+    if (d.size() < 8) return 0;
+    std::memcpy(&f.w, d.data(), 4), std::memcpy(&f.h, d.data() + 4, 4);
+    if (f.w < 2 || f.h < 2 || f.w > 20000 || f.h > 20000 || d.size() != 8 + 2 * size_t(f.w) * f.h) return 0;
+    const size_t N = size_t(f.w) * f.h;
+    f.mask.resize(N), f.defocus.resize(N);
+    for (size_t i = 0; i < N; i++) f.mask[i] = d[8 + i] / 255.f, f.defocus[i] = d[8 + N + i] / 255.f;
     auto *o = new Image();
-    bokeh(*img(h), refineMask(*img(h), buf<float>(e, mask), mw, mh), strength, down, *o);
+    bokeh(*img(h), f, radius, *o);
     return handle(o);
 }
 FN(void, toNv21)(JNIEnv *e, jobject, jlong h, jbyteArray out) {
     e->SetByteArrayRegion(out, 0, jsize(img(h)->d.size()), reinterpret_cast<const jbyte *>(img(h)->d.data()));
 }
 
-/** Upright n x n RGB floats 0..1 for the person finder. rot is the clockwise turn that makes the frame upright. */
-FN(void, segInput)(JNIEnv *e, jobject, jlong h, jint rot, jobject out, jint n) {
+/**
+ * Fills a network's input with an nw x nh RGB copy of part of the picture (crop: left, top, right, bottom in 0..1).
+ * Colours are (value - mean) / std; planar puts all reds first, then greens, then blues.
+ */
+FN(void, netInput)(JNIEnv *e, jobject, jlong h, jobject out, jint nw, jint nh, jfloatArray crop, jfloatArray mean, jfloatArray std, jboolean planar) {
     const Image &i = *img(h);
-    float *o = buf<float>(e, out);
-    const int sw = i.w / n, sh = i.h / n;
-    for (int y = 0; y < n; y++)
-        for (int x = 0; x < n; x++) {
-            float ux = (x + .5f) / n, uy = (y + .5f) / n, sx = ux, sy = uy;
-            if (rot == 90) sx = uy, sy = 1 - ux;
-            if (rot == 180) sx = 1 - ux, sy = 1 - uy;
-            if (rot == 270) sx = 1 - uy, sy = ux;
+    float *o = buf<float>(e, out), k[4], m[3], s[3];
+    e->GetFloatArrayRegion(crop, 0, 4, k);
+    e->GetFloatArrayRegion(mean, 0, 3, m);
+    e->GetFloatArrayRegion(std, 0, 3, s);
+    const int sw = int((k[2] - k[0]) * i.w / nw), sh = int((k[3] - k[1]) * i.h / nh);
+    const size_t N = size_t(nw) * nh;
+    for (int y = 0; y < nh; y++)
+        for (int x = 0; x < nw; x++) {
+            float sx = k[0] + (k[2] - k[0]) * (x + .5f) / nw, sy = k[1] + (k[3] - k[1]) * (y + .5f) / nh;
             int x0 = std::clamp(int(sx * i.w) - sw / 2, 0, i.w - sw - 1), y0 = std::clamp(int(sy * i.h) - sh / 2, 0, i.h - sh - 1);
             float Y = 0, V = 0, U = 0;
             int c = 0;
@@ -72,9 +113,9 @@ FN(void, segInput)(JNIEnv *e, jobject, jlong h, jint rot, jobject out, jint n) {
                     U += q[1];
                 }
             Y /= c, V = V / c - 128, U = U / c - 128;
-            *o++ = std::clamp((Y + 1.402f * V) / 255, 0.f, 1.f);
-            *o++ = std::clamp((Y - .344f * U - .714f * V) / 255, 0.f, 1.f);
-            *o++ = std::clamp((Y + 1.772f * U) / 255, 0.f, 1.f);
+            const float px[3] = {Y + 1.402f * V, Y - .344f * U - .714f * V, Y + 1.772f * U};
+            const size_t at = size_t(y) * nw + x;
+            for (int j = 0; j < 3; j++) o[planar ? j * N + at : 3 * at + j] = (std::clamp(px[j] / 255, 0.f, 1.f) - m[j]) / s[j];
         }
 }
 

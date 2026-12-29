@@ -69,32 +69,62 @@ int main() {
     {   // greys stay grey, skin moves less than foliage
         Image i(256, 256); for (int k = 0; k < 256 * 256; k++) i.y()[k] = 60 + (k % 256) / 2;
         auto put = [&](int x, int cr, int cb) { for (int y = 0; y < 128; y++) for (int c = x; c < x + 40; c++) i.vu()[y * 256 + 2 * c] = cr, i.vu()[y * 256 + 2 * c + 1] = cb; };
-        put(0, 128, 128); put(40, 152, 112); put(80, 112, 106); finish(i, {.3f, .25f, .45f, 0, .5f, 0});
+        put(0, 128, 128); put(40, 152, 112); put(80, 112, 106); finish(i, {.3f, .25f, .45f, .5f, 0, 1});
         auto mag = [&](int x) { float r = i.vu()[64 * 256 + 2 * x] - 128.f, b = i.vu()[64 * 256 + 2 * x + 1] - 128.f; return std::sqrt(r * r + b * b); };
         float skin = mag(60) / 28.8f, leaf = mag(100) / 27.2f;
         CHECK(mag(20) == 0, "grey stays neutral"); CHECK(leaf > skin * 1.1f && skin < 1.35f, "chroma gain: leaf %.2f, skin %.2f", leaf, skin);
     }
-    {   // blur: subject untouched, background smoothed, no crash when nobody is there
-        Image a = scene(w, h, 0, {350, 200, 300}, 0, 1), o; std::vector<float> m(64 * 48, 0);
-        for (int y = 13; y < 31; y++) for (int x = 22; x < 41; x++) m[y * 64 + x] = 1;
-        auto q = refineMask(a, m.data(), 64, 48);
-        for (int d : {0, 90, 180, 270}) {
-            bokeh(a, q, .7f, d, o);
-            Rect in{420, 270, 580, 430}, bg{40, 40, 250, 120};
-            CHECK(rms(o, a, in) < 1.5, "down %d subject change %.2f", d, rms(o, a, in));
-            if (d == 0) CHECK(sharpness(o.y(), w, w, h, bg) < .2f * sharpness(a.y(), w, w, h, bg), "background is blurred");
+    {   // blur: subject untouched, background smoothed, a far thing the matte kept by mistake is let go
+        Image a = scene(w, h, 0, {350, 200, 300}, 0, 1), o; const int n = 64;
+        std::vector<float> m(n * n, 0), k(n * n, 0), z(n * n, 1);
+        for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) {
+            float px = (x + .5f) * w / n, py = (y + .5f) * h / n; bool in = px > 350 && px < 650 && py > 200 && py < 500, wrong = px > 700 && px < 900 && py > 200 && py < 400;
+            m[y * n + x] = in; k[y * n + x] = in || wrong; z[y * n + x] = in ? 5 : 1; }
+        Rect in{420, 270, 580, 430}, bg{40, 40, 250, 120}, extra{740, 240, 860, 360};
+        Patch pm{m.data(), n, 0, 0, 1, 1}, pk{k.data(), n, 0, 0, 1, 1};
+        bokeh(a, focusMap(a, pm, pk, z.data(), n, n), .02f, o);
+        CHECK(rms(o, a, in) < 1.5, "subject change %.2f", rms(o, a, in));
+        CHECK(sharpness(o.y(), w, w, h, bg) < .2f * sharpness(a.y(), w, w, h, bg), "background is blurred");
+        CHECK(sharpness(o.y(), w, w, h, extra) < .3f * sharpness(a.y(), w, w, h, extra), "far object wrongly in the matte is blurred");
+        bokeh(a, focusMap(a, pm, pm, nullptr, 0, 0), .02f, o);
+        CHECK(rms(o, a, in) < 1.5 && sharpness(o.y(), w, w, h, bg) < .3f * sharpness(a.y(), w, w, h, bg), "works without a depth map");
+        std::vector<float> flat(n * n, 1); bokeh(a, focusMap(a, pm, pm, flat.data(), n, n), .02f, o);
+        CHECK(rms(o, a, {0, 0, w, h}) < 1, "no depth difference, no blur (%.2f)", rms(o, a, {0, 0, w, h}));
+        Image q = rotated(a, 90);
+        CHECK(rotated(q, 270).d == a.d && rotated(rotated(a, 180), 180).d == a.d && q.w == h, "rotation round trip");
+        CHECK(q.y()[h - 1] == a.y()[0], "clockwise: top left goes to top right");
+    }
+    {   // mains bands: three phases of a 100 Hz lamp at 30 fps, child moving
+        std::vector<Image> f; Image clean = scene(w, h, 0, {240, 300, 200}, 0, 0);
+        for (int k = 0; k < 3; k++) {
+            f.push_back(scene(w, h, 0, {200 + 40 * k, 300, 200}, 2, k + 1));
+            for (int y = 0; y < h; y++) { float g = std::pow(1 + .35f * std::sin(6.2832f * (y / 330.f + k / 3.f)), 1 / 2.2f);
+                for (int x = 0; x < w; x++) f[k].y()[y * w + x] = uint8_t(std::min(255.f, f[k].y()[y * w + x] * g)); }
         }
-        std::vector<float> none(q.size(), 0.f); bokeh(a, none, 1, 0, o); CHECK(rms(o, a, {0, 0, w, h}) == 0, "nobody in shot: photo unchanged");
+        Rect all{0, 0, w, h}; double before = rms(f[1], clean, all);
+        std::vector<Image *> p{&f[0], &f[1], &f[2]}; float g = deflicker(p);
+        CHECK(g > .2f && rms(f[1], clean, all) < .4 * before, "lamp bands %.1f -> %.1f", before, rms(f[1], clean, all));
+    }
+    {   // denoise: closer to the clean picture, colour speckle gone, clean picture untouched
+        std::mt19937 g(3); std::normal_distribution<float> N(0, 1);
+        Image clean = scene(w, h, 0, {350, 200, 300}, 0, 1), i = clean, c = clean;
+        for (int k = 0; k < w * h; k++) i.y()[k] = uint8_t(std::min(255.f, std::max(0.f, i.y()[k] + 8 * N(g))));
+        for (size_t k = size_t(w) * h; k < i.d.size(); k++) i.d[k] = uint8_t(i.d[k] + 8 * N(g));
+        auto chroma = [&](const Image &a) { double s = 0; for (size_t k = size_t(w) * h; k < a.d.size(); k++) { double d = double(a.d[k]) - clean.d[k]; s += d * d; } return std::sqrt(s / (a.d.size() / 3)); };
+        double y0 = rms(i, clean, {0, 0, w, h}), c0 = chroma(i); printf("      measured grain %.1f\n", noiseLevel(i)); denoise(i, 1);
+        CHECK(rms(i, clean, {0, 0, w, h}) < .75 * y0, "luma grain %.1f -> %.1f", y0, rms(i, clean, {0, 0, w, h}));
+        CHECK(chroma(i) < .3 * c0, "colour speckle %.1f -> %.1f", c0, chroma(i));
+        denoise(c, 1); CHECK(rms(c, clean, {0, 0, w, h}) < 2, "clean picture changes by %.2f", rms(c, clean, {0, 0, w, h}));
     }
     {   // full-size timing
         std::vector<Image> f; std::vector<const Image *> p;
         for (int i = 0; i < 4; i++) f.push_back(scene(4080, 3060, 3 * i, {900 + 60 * i, 900, 900}, 8, i + 1));
         for (auto &x : f) p.push_back(&x);
         auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
-        Image o, z; double t0 = now(); merge(p, 1, o); double t1 = now(); finish(o, {.3f, .25f, .4f, 0, .6f, .8f}); double t2 = now();
-        std::vector<float> m(64 * 48, 0); for (int y = 14; y < 28; y++) for (int x = 15; x < 29; x++) m[y * 64 + x] = 1;
-        bokeh(o, refineMask(o, m.data(), 64, 48), .6f, 0, z); double t3 = now();
-        printf("12MP here: merge 4 frames %.2fs, finish %.2fs, blur %.2fs\n", t1 - t0, t2 - t1, t3 - t2);
+        Image o, z; double t0 = now(); merge(p, 1, o); double t1 = now(); denoise(o, 1); double t15 = now(); finish(o, {.3f, .25f, .4f, .6f, .6f, 1.1f}); double t2 = now();
+std::vector<float> m(64 * 64, 0), d(64 * 64, 1); for (int y = 18; y < 38; y++) for (int x = 15; x < 29; x++) m[y * 64 + x] = 1, d[y * 64 + x] = 4;
+        bokeh(o, focusMap(o, {m.data(), 64, 0, 0, 1, 1}, {m.data(), 64, 0, 0, 1, 1}, d.data(), 64, 64), .014f, z); double t3 = now();
+        printf("12MP here: merge 4 frames %.2fs, denoise %.2fs, finish %.2fs, blur %.2fs\n", t1 - t0, t15 - t1, t2 - t15, t3 - t2);
     }
     printf("%d failures\n", fails);
     return fails != 0;

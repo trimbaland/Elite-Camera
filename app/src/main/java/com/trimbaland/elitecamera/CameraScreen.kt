@@ -49,32 +49,37 @@ import kotlin.math.roundToInt
 val Ink = Color(0xFF101316)
 val Panel = Color(0xFF20252B)
 val Amber = Color(0xFFFFC24B)
-val Mint = Color(0xFF7FE0A8)
-val Coral = Color(0xFFFF8E72)
 
 fun icon(path: String) = ImageVector.Builder("i", 24.dp, 24.dp, 24f, 24f).addPath(addPathNodes(path), fill = SolidColor(Color.White)).build()
 val FlipIcon = icon("M19,8l-4,4h3c0,3.31 -2.69,6 -6,6 -1.01,0 -1.97,-0.25 -2.8,-0.7l-1.46,1.46C8.97,19.54 10.43,20 12,20c4.42,0 8,-3.58 8,-8h3l-4,-4zM6,12c0,-3.31 2.69,-6 6,-6 1.01,0 1.97,0.25 2.8,0.7l1.46,-1.46C15.03,4.46 13.57,4 12,4c-4.42,0 -8,3.58 -8,8H1l4,4 4,-4H6z")
 val MoreIcon = icon("M6,10c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM18,10c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM12,10c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2z")
 
+val DepthIcon = icon("M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zM12,20c-4.42,0 -8,-3.58 -8,-8s3.58,-8 8,-8 8,3.58 8,8 -3.58,8 -8,8zM12,8c-2.21,0 -4,1.79 -4,4s1.79,4 4,4 4,-1.79 4,-4 -1.79,-4 -4,-4z")
+
 data class CameraUi(
     val live: LiveInfo = LiveInfo(), val zoom: Float = 1f, val zooms: List<Float> = listOf(.6f, 1f, 2f, 3f),
-    val blur: Boolean = true, val saving: Int = 0, val thumb: ImageBitmap? = null, val problem: String? = null, val taken: Int = 0,
+    val depth: Boolean = true, val saving: Int = 0, val thumb: ImageBitmap? = null, val problem: String? = null, val taken: Int = 0,
 )
 
 class CameraActions(
     val press: () -> Unit = {}, val holdStart: () -> Unit = {}, val holdEnd: () -> Unit = {}, val zoom: (Float) -> Unit = {},
-    val focus: (Float, Float) -> Unit = { _, _ -> }, val toggleBlur: () -> Unit = {}, val flip: () -> Unit = {},
+    val focus: (Float, Float) -> Unit = { _, _ -> }, val toggleDepth: () -> Unit = {}, val flip: () -> Unit = {},
     val review: () -> Unit = {}, val more: () -> Unit = {},
 )
 
 @Composable
 fun CameraScreen(ui: CameraUi, act: CameraActions, viewfinder: @Composable (Modifier) -> Unit) {
-    Column(Modifier.fillMaxSize().background(Ink).systemBarsPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Status(ui, Modifier.weight(1f))
-            IconBox(MoreIcon, "Settings", Color.Transparent, act.more)
+    Column(Modifier.fillMaxSize().background(Color.Black).systemBarsPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Switch, onClick = act.toggleDepth), contentAlignment = Alignment.Center) {
+                Icon(DepthIcon, if (ui.depth) "Background blur on" else "Background blur off", Modifier.size(26.dp), tint = if (ui.depth) Amber else Color(0xFF7C858F))
+            }
+            Text(hint(ui), Modifier.weight(1f), color = Color.White, fontSize = 15.sp, maxLines = 1, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            IconBox(MoreIcon, "More", Color.Transparent, act.more)
         }
         val zoomNow by rememberUpdatedState(ui.zoom)
+        val flash = remember { androidx.compose.animation.core.Animatable(0f) }
+        LaunchedEffect(ui.taken) { if (ui.taken > 0) { flash.snapTo(.55f); flash.animateTo(0f, androidx.compose.animation.core.tween(180)) } }
         Box(Modifier.fillMaxWidth().aspectRatio(3 / 4f)) {
             viewfinder(Modifier.fillMaxSize())
             Canvas(
@@ -82,82 +87,58 @@ fun CameraScreen(ui: CameraUi, act: CameraActions, viewfinder: @Composable (Modi
                     .pointerInput(Unit) { detectTransformGestures { _, _, z, _ -> if (z != 1f) act.zoom(zoomNow * z) } }
                     .pointerInput(Unit) { detectTapGestures { act.focus(it.x / size.width, it.y / size.height) } }
             ) {
+                if (flash.value > 0) drawRect(Color.Black, alpha = flash.value)
+                // Rounded corners are painted on, because the live picture itself cannot be clipped.
+                val r = CornerRadius(22.dp.toPx())
+                drawPath(androidx.compose.ui.graphics.Path().apply {
+                    fillType = androidx.compose.ui.graphics.PathFillType.EvenOdd
+                    addRect(androidx.compose.ui.geometry.Rect(Offset.Zero, size))
+                    addRoundRect(androidx.compose.ui.geometry.RoundRect(0f, 0f, size.width, size.height, r))
+                }, Color.Black)
                 ui.live.face?.let { f ->
                     val b = f.grow(1.25f)
-                    drawRoundRect(if (ui.live.focused) Mint else Color.White.copy(alpha = .7f), Offset(b.l * size.width, b.t * size.height),
-                        Size(b.w * size.width, b.h * size.height), CornerRadius(18.dp.toPx()), style = Stroke(2.dp.toPx()))
-                }
-            }
-            Row(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp).clip(CircleShape).background(Color(0x80101316)).padding(4.dp)) {
-                val nearest = ui.zooms.minByOrNull { abs(it - ui.zoom) }
-                ui.zooms.forEach { z ->
-                    val on = z == nearest
-                    Box(Modifier.size(44.dp).clip(CircleShape).background(if (on) Color(0xE6101316) else Color.Transparent)
-                        .clickable(role = Role.Button, onClickLabel = "Zoom $z") { act.zoom(z) }, contentAlignment = Alignment.Center) {
-                        Text(label(if (on) ui.zoom else z) + if (on) "×" else "", color = if (on) Amber else Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    }
+                    drawRoundRect(Color.White.copy(alpha = if (ui.live.focused) .9f else .35f), Offset(b.l * size.width, b.t * size.height),
+                        Size(b.w * size.width, b.h * size.height), CornerRadius(18.dp.toPx()), style = Stroke(1.5.dp.toPx()))
                 }
             }
             ui.problem?.let {
                 Text(it, Modifier.align(Alignment.Center).padding(24.dp).clip(RoundedCornerShape(16.dp)).background(Panel).padding(20.dp), color = Color.White, fontSize = 16.sp)
             }
         }
-        Spacer(Modifier.weight(1f))
-        BlurToggle(ui.blur, act.toggleBlur)
-        Spacer(Modifier.weight(1f))
-        Row(Modifier.fillMaxWidth().padding(horizontal = 32.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(60.dp).clip(RoundedCornerShape(16.dp)).background(Panel)
-                .clickable(enabled = ui.thumb != null, onClickLabel = "Open last photo", onClick = act.review)) {
-                ui.thumb?.let { Image(it, "Last photo", Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
-                if (ui.saving > 0) Text(ui.saving.toString(), Modifier.align(Alignment.TopEnd).padding(4.dp).clip(CircleShape).background(Amber).padding(horizontal = 6.dp),
-                    color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(14.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            val nearest = ui.zooms.minByOrNull { abs(it - ui.zoom) }
+            ui.zooms.forEach { z ->
+                val on = z == nearest
+                Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClickLabel = "Zoom $z") { act.zoom(z) }, contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(if (on) 42.dp else 34.dp).clip(CircleShape).background(Panel), contentAlignment = Alignment.Center) {
+                        Text(label(if (on) ui.zoom else z) + if (on) "×" else "", color = if (on) Amber else Color.White, fontSize = if (on) 14.sp else 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
-            Shutter(ui.taken, act)
-            IconBox(FlipIcon, "Switch to the other camera", Panel, act.flip, 60)
         }
         Spacer(Modifier.weight(1f))
-        Text("Tap for one. Hold for a burst.", color = Color(0xFF9AA3AD), fontSize = 13.sp)
-        Spacer(Modifier.height(12.dp))
+        Row(Modifier.fillMaxWidth().padding(horizontal = 36.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(56.dp).clip(CircleShape).background(Panel).clickable(enabled = ui.thumb != null, onClickLabel = "Open last photo", onClick = act.review), contentAlignment = Alignment.Center) {
+                ui.thumb?.let { Image(it, "Last photo", Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
+                if (ui.saving > 0) androidx.compose.material3.CircularProgressIndicator(Modifier.fillMaxSize(), color = Color.White, strokeWidth = 2.5.dp)
+            }
+            Shutter(ui.taken, act)
+            IconBox(FlipIcon, "Switch to the other camera", Panel, act.flip, 56)
+        }
+        Spacer(Modifier.weight(1.2f))
     }
 }
 
 private fun label(z: Float) = if (z < 1) ".${(z * 10).roundToInt()}" else if (abs(z - z.roundToInt()) < .06f) z.roundToInt().toString() else "%.1f".format(z)
 
-/** One plain sentence about whether movement will come out sharp, with the shutter speed as proof. */
-@Composable
-private fun Status(ui: CameraUi, m: Modifier) {
-    val e = ui.live.exposure
-    val (colour, words) = when {
-        e == null -> Color.Gray to "Starting"
-        ui.live.freeze == Freeze.FROZEN -> Mint to "Freezing movement"
-        ui.live.freeze == Freeze.FAIR -> Amber to "Good for gentle movement"
-        else -> Coral to "Dim. Find more light"
-    }
-    Row(m, verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(10.dp).clip(CircleShape).background(colour))
-        Spacer(Modifier.width(10.dp))
-        Text(words, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-        if (e != null) {
-            Spacer(Modifier.width(8.dp))
-            Text("1/${(1 / e.seconds).roundToInt()}", color = Color(0xFF9AA3AD), fontSize = 14.sp, maxLines = 1)
-        }
-    }
-}
-
-@Composable
-private fun BlurToggle(on: Boolean, toggle: () -> Unit) {
-    Row(Modifier.clip(CircleShape).background(if (on) Amber else Panel).clickable(role = Role.Switch, onClick = toggle)
-        .heightIn(min = 48.dp).padding(horizontal = 22.dp), verticalAlignment = Alignment.CenterVertically) {
-        Canvas(Modifier.size(22.dp)) {
-            val c = if (on) Ink else Color.White
-            drawCircle(c, size.minDimension * .2f)
-            for (i in 0 until 8) {
-                val a = i * Math.PI / 4
-                drawCircle(c.copy(alpha = .45f), size.minDimension * .09f, center + Offset((kotlin.math.cos(a) * size.width * .4).toFloat(), (kotlin.math.sin(a) * size.width * .4).toFloat()))
-            }
-        }
-        Spacer(Modifier.width(10.dp))
-        Text(if (on) "Soft background on" else "Soft background off", color = if (on) Ink else Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+/** Silent unless there is something the person can do about it. */
+private fun hint(ui: CameraUi): String {
+    val e = ui.live.exposure ?: return ""
+    return when {
+        e.iso >= 3000 -> "Very dim. More light will help"
+        ui.live.freeze == Freeze.NEEDS_LIGHT -> "Moving fast. More light will help"
+        else -> ""
     }
 }
 
@@ -166,7 +147,7 @@ private fun BlurToggle(on: Boolean, toggle: () -> Unit) {
 private fun Shutter(taken: Int, act: CameraActions) {
     var down by remember { mutableStateOf(false) }
     val s by animateFloatAsState(if (down) .86f else 1f, label = "shutter")
-    Box(Modifier.size(88.dp).semantics { contentDescription = "Take photo"; role = Role.Button; onClick { act.press(); true } }
+    Box(Modifier.size(82.dp).semantics { contentDescription = "Take photo"; role = Role.Button; onClick { act.press(); true } }
         .pointerInput(Unit) {
             awaitEachGesture {
                 awaitFirstDown()
@@ -194,46 +175,40 @@ fun IconBox(i: ImageVector, what: String, bg: Color, tap: () -> Unit, size: Int 
 }
 
 data class ReviewUi(
-    val image: ImageBitmap? = null, val finish: Finish = Finish(.6f, .55f), val hasPerson: Boolean = true,
-    val changed: Boolean = false, val busy: Boolean = false, val comparing: Boolean = false, val position: String = "",
+    val image: ImageBitmap? = null, val finish: Finish = Finish(.5f, .5f), val hasPerson: Boolean = true,
+    val adjusting: Boolean = false, val busy: Boolean = false,
 )
 
 class ReviewActions(
-    val back: () -> Unit = {}, val change: (Finish) -> Unit = {}, val settle: () -> Unit = {}, val save: () -> Unit = {},
-    val share: () -> Unit = {}, val delete: () -> Unit = {}, val compare: (Boolean) -> Unit = {}, val step: (Int) -> Unit = {},
+    val back: () -> Unit = {}, val change: (Finish) -> Unit = {}, val settle: () -> Unit = {}, val adjust: () -> Unit = {},
+    val done: () -> Unit = {}, val share: () -> Unit = {}, val delete: () -> Unit = {}, val step: (Int) -> Unit = {},
 )
 
+/** Just the photo. Adjusting is there for the rare time it is wanted, and out of sight otherwise. */
 @Composable
 fun ReviewScreen(ui: ReviewUi, act: ReviewActions) {
     // The empty gesture stops taps in the gaps from reaching the shutter underneath.
-    Column(Modifier.fillMaxSize().background(Ink).pointerInput(Unit) { detectTapGestures { } }.systemBarsPadding()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButtonish("Camera", act.back)
-            Text(ui.position, Modifier.weight(1f), color = Color(0xFF9AA3AD), fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-            TextButtonish("Delete", act.delete, Coral)
-        }
+    Column(Modifier.fillMaxSize().background(Color.Black).pointerInput(Unit) { detectTapGestures { } }.systemBarsPadding()) {
         var drag by remember { mutableFloatStateOf(0f) }
-        Box(Modifier.fillMaxWidth().weight(1f)
-            .pointerInput(Unit) {
-                detectHorizontalDragGestures(onDragStart = { drag = 0f },
-                    onDragEnd = { if (abs(drag) > size.width / 6) act.step(if (drag < 0) 1 else -1) }) { _, d -> drag += d }
-            }
-            .pointerInput(Unit) {
-                detectTapGestures(onLongPress = { act.compare(true) }, onPress = { tryAwaitRelease(); act.compare(false) })
-            }, contentAlignment = Alignment.Center) {
+        Box(Modifier.fillMaxWidth().weight(1f).pointerInput(Unit) {
+            detectHorizontalDragGestures(onDragStart = { drag = 0f },
+                onDragEnd = { if (abs(drag) > size.width / 6) act.step(if (drag < 0) 1 else -1) }) { _, d -> drag += d }
+        }, contentAlignment = Alignment.Center) {
             ui.image?.let { Image(it, "Photo", Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
-            if (ui.image == null) Text("Opening", color = Color(0xFF9AA3AD))
-            if (ui.comparing) Text("As shot", Modifier.align(Alignment.TopCenter).padding(12.dp).clip(CircleShape).background(Color(0xCC101316)).padding(horizontal = 14.dp, vertical = 6.dp), color = Color.White, fontSize = 14.sp)
         }
-        Column(Modifier.padding(horizontal = 24.dp, vertical = 12.dp)) {
-            if (ui.hasPerson) Labelled("Background blur", ui.finish.blur, { act.change(ui.finish.copy(blur = it)) }, act.settle)
-            else Text("No person or pet found in this one, so the background is left as it was.", color = Color(0xFF9AA3AD), fontSize = 14.sp)
+        if (ui.adjusting) Column(Modifier.padding(horizontal = 24.dp)) {
+            if (ui.hasPerson) Labelled("Blur", ui.finish.blur, { act.change(ui.finish.copy(blur = it)) }, act.settle)
             Labelled("Colour", ui.finish.colour, { act.change(ui.finish.copy(colour = it)) }, act.settle)
-            Text("Press and hold the photo to see it as shot.", color = Color(0xFF9AA3AD), fontSize = 13.sp)
-            Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Big("Share", Panel, Color.White, Modifier.weight(1f), !ui.busy, act.share)
-                Big(if (ui.busy) "Saving" else if (ui.changed) "Save changes" else "Saved", if (ui.changed) Amber else Panel, if (ui.changed) Ink else Color(0xFF9AA3AD), Modifier.weight(1f), ui.changed && !ui.busy, act.save)
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+            if (ui.adjusting) {
+                Spacer(Modifier.width(1.dp))
+                TextButtonish(if (ui.busy) "Saving" else "Done", { if (!ui.busy) act.done() }, Amber)
+            } else {
+                TextButtonish("Camera", act.back)
+                TextButtonish("Share", act.share)
+                TextButtonish("Adjust", act.adjust)
+                TextButtonish("Delete", act.delete)
             }
         }
     }
@@ -242,7 +217,7 @@ fun ReviewScreen(ui: ReviewUi, act: ReviewActions) {
 @Composable
 fun Labelled(name: String, v: Float, change: (Float) -> Unit, done: () -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(name, Modifier.width(128.dp), color = Color.White, fontSize = 15.sp)
+        Text(name, Modifier.width(72.dp), color = Color.White, fontSize = 15.sp)
         Slider(v, change, Modifier.weight(1f).semantics { contentDescription = name }, onValueChangeFinished = done,
             colors = SliderDefaults.colors(thumbColor = Amber, activeTrackColor = Amber, inactiveTrackColor = Panel))
     }
@@ -263,19 +238,15 @@ private fun TextButtonish(t: String, tap: () -> Unit, c: Color = Color.White) {
 }
 
 @Composable
-fun SettingsPanel(default: Finish, change: (Finish) -> Unit, report: () -> Unit, close: () -> Unit) {
+fun MorePanel(report: () -> Unit, close: () -> Unit) {
     Box(Modifier.fillMaxSize().background(Color(0x99000000)).clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, null, onClick = close), contentAlignment = Alignment.BottomCenter) {
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)).background(Ink)
             .clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, null) {}
             .navigationBarsPadding().padding(24.dp)) {
-            Text("New photos", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(8.dp))
-            Labelled("Background blur", default.blur, { change(default.copy(blur = it)) }, {})
-            Labelled("Colour", default.colour, { change(default.copy(colour = it)) }, {})
-            Text("Volume buttons also take a photo. You can change blur and colour after the shot.", color = Color(0xFF9AA3AD), fontSize = 13.sp)
-            Spacer(Modifier.height(16.dp))
+            Text("Tap the shutter for one photo, or hold it for a burst. The volume buttons work too.", color = Color.White, fontSize = 15.sp)
+            Spacer(Modifier.height(20.dp))
             Big("Share camera report", Panel, Color.White, Modifier.fillMaxWidth(), true, report)
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
             Text("Text only: what this phone's cameras allow, and how the last shot was taken. No pictures.", color = Color(0xFF9AA3AD), fontSize = 13.sp)
         }
     }
