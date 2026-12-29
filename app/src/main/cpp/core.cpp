@@ -515,7 +515,7 @@ void finish(Image &img, const Look &k) {
             if ((s += hist[i]) > t) return i / 255.f;
         return 1.f;
     };
-    float black = std::min(.05f, pct(.005f) * .8f), white = clampf(pct(.995f) * 1.03f, .85f, 1.f);
+    float black = std::min(.05f, pct(.005f) * .8f), white = clampf(pct(.995f) * 1.03f, .92f, 1.f);
 
     float tone[1024];
     for (int i = 0; i < 1024; i++) {

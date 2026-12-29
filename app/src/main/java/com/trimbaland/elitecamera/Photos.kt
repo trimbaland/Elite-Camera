@@ -113,19 +113,38 @@ class PhotoLab(private val context: Context) {
             val dir = File(root, "%d-%d".format(shot.wallTime, System.nanoTime() % 100000)).apply { mkdirs() }
             // The untouched original is on disk before anything clever happens to it.
             File(dir, "original.jpg").outputStream().use { writeJpeg(merged, 97, it) }
-            val mask = runCatching { finder.find(merged, shot.rotation) }.onFailure { Log.e("EliteCamera", "mask", it) }.getOrNull()
-            val share = mask?.count { it > .6f }?.div(mask.size.toFloat()) ?: 0f
-            // Nobody found, or the whole frame claimed: a blur would be a guess, so leave the photo alone.
-            val person = share in .006f..0.93f
-            if (person) File(dir, "mask.bin").writeBytes(ByteArray(mask!!.size) { (mask[it] * 255).toInt().toByte() })
-            val draft = Photo(dir, Uri.EMPTY, shot.rotation, shot.exposure.iso, shot.exposure.seconds, shot.focalMm, shot.aperture, shot.wallTime, person, finish)
-            val out = render(merged, draft, finish)
-            val photo = try { draft.copy(uri = publish(out, draft, null)) } finally { Native.free(out) }
-            save(photo)
-            prune()
-            return photo
+            val rough = Photo(dir, Uri.EMPTY, shot.rotation, shot.exposure.iso, shot.exposure.seconds, shot.focalMm, shot.aperture, shot.wallTime, false, finish)
+            save(rough) // enough for rescue() to finish the job if the app is closed before the end
+            return complete(merged, rough)
         } finally {
             Native.free(merged)
+        }
+    }
+
+    private fun complete(merged: Long, rough: Photo): Photo {
+        val dir = rough.dir
+        val finish = rough.finish
+        val mask = runCatching { finder.find(merged, rough.rotation) }.onFailure { Log.e("EliteCamera", "mask", it) }.getOrNull()
+        val share = mask?.count { it > .6f }?.div(mask.size.toFloat()) ?: 0f
+        // Nobody found, or the whole frame claimed: a blur would be a guess, so leave the photo alone.
+        val person = share in .006f..0.93f
+        if (person) File(dir, "mask.bin").writeBytes(ByteArray(mask!!.size) { (mask[it] * 255).toInt().toByte() })
+        val draft = rough.copy(hasPerson = person)
+        val out = render(merged, draft, finish)
+        val photo = try { draft.copy(uri = publish(out, draft, null)) } finally { Native.free(out) }
+        save(photo)
+        prune()
+        return photo
+    }
+
+    /** Finishes photos that were cut short, for example by the battery running out. */
+    fun rescue(done: (Photo) -> Unit) = worker.execute {
+        dirs().mapNotNull(::load).filter { it.uri == Uri.EMPTY }.forEach { p ->
+            runCatching {
+                val bmp = BitmapFactory.decodeFile(p.original.path)
+                val src = Native.fromBitmap(bmp).also { bmp.recycle() }
+                try { complete(src, p) } finally { Native.free(src) }
+            }.onSuccess(done).onFailure { Log.e("EliteCamera", "rescue", it) }
         }
     }
 
@@ -174,7 +193,7 @@ class PhotoLab(private val context: Context) {
         done()
     }
 
-    fun recent(done: (List<Photo>) -> Unit) = worker.execute { done(dirs().mapNotNull(::load)) }
+    fun recent(done: (List<Photo>) -> Unit) = worker.execute { done(dirs().mapNotNull(::load).filter { it.uri != Uri.EMPTY }) }
 
     private fun dirs() = root.listFiles()?.filter { it.isDirectory }?.sortedByDescending { it.name } ?: emptyList()
 

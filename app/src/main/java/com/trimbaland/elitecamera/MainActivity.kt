@@ -76,6 +76,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         lab.recent { p -> runOnUiThread { if (photos.isEmpty()) photos = p; p.firstOrNull()?.let(::showThumb) } }
+        if (state == null) lab.rescue { p -> runOnUiThread { photos = (photos + p).sortedByDescending { it.time }; showThumb(photos[0]) } }
         setContent {
             MaterialTheme(darkColorScheme(primary = Amber, background = Ink, surface = Panel)) { Content() }
         }

@@ -475,6 +475,9 @@ class CameraEngine(
             s.append(" lenses ${c.physicalCameraIds} focal ${c[CC.LENS_INFO_AVAILABLE_FOCAL_LENGTHS]?.toList()} zoom ${c[CC.CONTROL_ZOOM_RATIO_RANGE]}\n")
             s.append(" iso ${c[CC.SENSOR_INFO_SENSITIVITY_RANGE]} boost ${c[CC.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE]} exposure ${c[CC.SENSOR_INFO_EXPOSURE_TIME_RANGE]}\n")
             s.append(" faces ${c[CC.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES]?.toList()} af regions ${c[CC.CONTROL_MAX_REGIONS_AF]} fps ${c[CC.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES]?.toList()}\n")
+            for (f in listOf(ImageFormat.RAW_SENSOR, ImageFormat.RAW10, ImageFormat.RAW12, ImageFormat.YCBCR_P010))
+                m?.getOutputSizes(f)?.take(3)?.forEach { z -> s.append(" format $f $z ${m.getOutputMinFrameDuration(f, z) / 1_000_000}ms\n") }
+            s.append(" raw streams ${c[CC.REQUEST_MAX_NUM_OUTPUT_RAW]} bayer ${c[CC.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT]} white ${c[CC.SENSOR_INFO_WHITE_LEVEL]} sync ${c[CC.SYNC_MAX_LATENCY]}\n")
             m?.getOutputSizes(ImageFormat.YUV_420_888)?.take(6)?.forEach { z -> s.append(" yuv $z ${m.getOutputMinFrameDuration(ImageFormat.YUV_420_888, z) / 1_000_000}ms\n") }
         }
         done(s.toString())
