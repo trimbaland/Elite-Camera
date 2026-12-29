@@ -188,12 +188,13 @@ class CameraEngine(
             SystemClock.elapsedRealtimeNanos() - System.nanoTime() else 0
     }
 
+    /** Biggest first among sizes the camera can stream smoothly, then slower or smaller ones as a last resort. */
     private fun frameSizes(): List<Size> {
         val map = cc[CC.SCALER_STREAM_CONFIGURATION_MAP]!!
+        fun quick(s: Size) = map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, s) <= 50_000_000 && s.width >= 1900
         return map.getOutputSizes(ImageFormat.YUV_420_888)
-            .filter { abs(it.width / it.height.toFloat() - 4 / 3f) < .02f && it.width.toLong() * it.height <= 13_500_000 && it.width >= 1900 }
-            .filter { map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, it) <= 50_000_000 }
-            .sortedByDescending { it.width * it.height }
+            .filter { abs(it.width / it.height.toFloat() - 4 / 3f) < .02f && it.width.toLong() * it.height <= 13_500_000 && it.width >= 1200 }
+            .sortedWith(compareByDescending<Size> { quick(it) }.thenByDescending { it.width * it.height })
     }
 
     private fun startSession(gen: Int, attempt: Int = 0) {

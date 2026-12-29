@@ -77,4 +77,14 @@ class ScreensTest {
         b.performTouchInput { up() }
         rule.runOnIdle { assertEquals(listOf("press", "press", "start", "end"), log) }
     }
+
+    @Test fun reviewDoesNotLetTapsThroughToTheShutter() {
+        var pressed = 0
+        rule.setContent {
+            CameraScreen(CameraUi(), CameraActions(press = { pressed++ })) { Box(it) }
+            ReviewScreen(ReviewUi(sample), ReviewActions())
+        }
+        rule.onAllNodes(isRoot())[0].performTouchInput { for (y in 0..19) for (x in 1..9) if (y !in 0..1) click(percentOffset(x / 10f, y / 20f + .02f)) }
+        rule.runOnIdle { assertEquals(0, pressed) }
+    }
 }

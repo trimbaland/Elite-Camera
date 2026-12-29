@@ -205,7 +205,8 @@ class ReviewActions(
 
 @Composable
 fun ReviewScreen(ui: ReviewUi, act: ReviewActions) {
-    Column(Modifier.fillMaxSize().background(Ink).systemBarsPadding()) {
+    // The empty gesture stops taps in the gaps from reaching the shutter underneath.
+    Column(Modifier.fillMaxSize().background(Ink).pointerInput(Unit) { detectTapGestures { } }.systemBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButtonish("Camera", act.back)
             Text(ui.position, Modifier.weight(1f), color = Color(0xFF9AA3AD), fontSize = 14.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
