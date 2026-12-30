@@ -1,4 +1,5 @@
 #include "core.h"
+#include "kit.h"
 
 #include <algorithm>
 #include <atomic>
@@ -8,230 +9,6 @@
 #include <thread>
 
 namespace elite {
-namespace {
-
-template <class F>
-void parallelRows(int n, int grain, F f) {
-    int workers = std::min(6u, std::max(1u, std::thread::hardware_concurrency()));
-    std::atomic<int> next{0};
-    auto run = [&] {
-        for (int s; (s = next.fetch_add(grain)) < n;) f(s, std::min(n, s + grain));
-    };
-    std::vector<std::thread> pool;
-    for (int i = 1; i < workers; i++) pool.emplace_back(run);
-    run();
-    for (auto &t : pool) t.join();
-}
-
-inline float clampf(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
-inline int clampi(int v, int a, int b) { return v < a ? a : v > b ? b : v; }
-inline uint8_t u8(float v) { return uint8_t(clampf(v + .5f, 0, 255)); }
-inline float smooth(float a, float b, float x) {
-    x = clampf((x - a) / (b - a), 0, 1);
-    return x * x * (3 - 2 * x);
-}
-
-struct Plane {
-    int w = 0, h = 0;
-    std::vector<uint8_t> d;
-};
-struct View {
-    const uint8_t *d;
-    int w, h;
-};
-
-Plane half(View s) {
-    Plane o;
-    o.w = s.w / 2;
-    o.h = s.h / 2;
-    o.d.resize(size_t(o.w) * o.h);
-    parallelRows(o.h, 32, [&](int a, int b) {
-        for (int y = a; y < b; y++) {
-            const uint8_t *p = s.d + size_t(2 * y) * s.w, *q = p + s.w;
-            uint8_t *r = &o.d[size_t(y) * o.w];
-            for (int x = 0; x < o.w; x++)
-                r[x] = uint8_t((p[2 * x] + p[2 * x + 1] + q[2 * x] + q[2 * x + 1] + 2) >> 2);
-        }
-    });
-    return o;
-}
-
-constexpr int kFar = 1 << 28;
-
-/** Sum of absolute differences of an n x n tile; a displaced tile must stay inside the frame. */
-int sad(View a, View b, int x, int y, int dx, int dy, int n, int limit) {
-    int x2 = x + dx, y2 = y + dy;
-    if (x2 < 0 || y2 < 0 || x2 + n > b.w || y2 + n > b.h) return kFar;
-    int s = 0;
-    for (int j = 0; j < n; j++) {
-        const uint8_t *p = a.d + size_t(y + j) * a.w + x, *q = b.d + size_t(y2 + j) * b.w + x2;
-        int row = 0;
-        for (int i = 0; i < n; i++) row += std::abs(int(p[i]) - int(q[i]));
-        s += row;
-        if (s >= limit) return s;
-    }
-    return s;
-}
-
-struct Vec { int x, y; };
-struct Field {
-    int cols = 0, rows = 0, step = 1;
-    std::vector<Vec> v;
-    Vec at(int px, int py) const {
-        return v[size_t(clampi(py / step, 0, rows - 1)) * cols + clampi(px / step, 0, cols - 1)];
-    }
-};
-
-/** One pyramid level: refine the parent's vectors, also trying the neighbours' and zero motion. */
-Field alignLevel(View a, View b, const Field *parent, int tile, int radius) {
-    Field f;
-    f.step = tile;
-    f.cols = std::max(1, (a.w + tile - 1) / tile);
-    f.rows = std::max(1, (a.h + tile - 1) / tile);
-    f.v.assign(size_t(f.cols) * f.rows, {0, 0});
-    parallelRows(f.rows, 2, [&](int r0, int r1) {
-        for (int r = r0; r < r1; r++)
-            for (int c = 0; c < f.cols; c++) {
-                int x = std::min(c * tile, a.w - tile), y = std::min(r * tile, a.h - tile);
-                Vec best{0, 0};
-                // Prefer zero motion on ties, so flat areas do not wander.
-                int cost = sad(a, b, x, y, 0, 0, tile, kFar) - tile * tile / 4;
-                auto test = [&](int dx, int dy) {
-                    int s = sad(a, b, x, y, dx, dy, tile, cost);
-                    if (s < cost) cost = s, best = {dx, dy};
-                };
-                if (parent) {
-                    int px = (x + tile / 2) / 2, py = (y + tile / 2) / 2, st = parent->step;
-                    const Vec cand[] = {parent->at(px, py), parent->at(px - st, py), parent->at(px + st, py),
-                                        parent->at(px, py - st), parent->at(px, py + st)};
-                    for (Vec q : cand) test(q.x * 2, q.y * 2);
-                }
-                Vec m = best;
-                for (int dy = -radius; dy <= radius; dy++)
-                    for (int dx = -radius; dx <= radius; dx++) test(m.x + dx, m.y + dy);
-                f.v[size_t(r) * f.cols + c] = best;
-            }
-    });
-    return f;
-}
-
-constexpr int kLevels = 5;  // full, 1/2, 1/4, 1/8, 1/16
-
-struct Pyramid {
-    Plane p[kLevels];
-    View v[kLevels];
-    explicit Pyramid(const Image &i) {
-        v[0] = {i.y(), i.w, i.h};
-        for (int l = 1; l < kLevels; l++) {
-            p[l] = half(v[l - 1]);
-            v[l] = {p[l].d.data(), p[l].w, p[l].h};
-        }
-    }
-};
-
-Field alignFrames(const Pyramid &a, const Pyramid &b) {
-    Field f;
-    bool first = true;
-    for (int l = kLevels - 1; l >= 0; l--) {
-        int tile = l == 0 ? 32 : 16;
-        if (a.v[l].w < tile || a.v[l].h < tile) continue;
-        f = alignLevel(a.v[l], b.v[l], first ? nullptr : &f, tile, first ? 10 : l == 0 ? 1 : 2);
-        first = false;
-    }
-    return f;
-}
-
-void boxBlur(std::vector<float> &a, int w, int h, int r) {
-    std::vector<float> t(a.size());
-    parallelRows(h, 16, [&](int y0, int y1) {
-        for (int y = y0; y < y1; y++) {
-            const float *p = &a[size_t(y) * w];
-            float *q = &t[size_t(y) * w];
-            double s = 0;
-            for (int x = -r; x <= r; x++) s += p[clampi(x, 0, w - 1)];
-            for (int x = 0; x < w; x++) {
-                q[x] = float(s / (2 * r + 1));
-                s += p[std::min(w - 1, x + r + 1)] - p[std::max(0, x - r)];
-            }
-        }
-    });
-    parallelRows(w, 64, [&](int x0, int x1) {
-        std::vector<double> s(size_t(x1 - x0), 0);
-        for (int y = -r; y <= r; y++)
-            for (int x = x0; x < x1; x++) s[x - x0] += t[size_t(clampi(y, 0, h - 1)) * w + x];
-        for (int y = 0; y < h; y++) {
-            const float *in = &t[size_t(std::min(h - 1, y + r + 1)) * w];
-            const float *out = &t[size_t(std::max(0, y - r)) * w];
-            for (int x = x0; x < x1; x++) {
-                a[size_t(y) * w + x] = float(s[x - x0] / (2 * r + 1));
-                s[x - x0] += in[x] - out[x];
-            }
-        }
-    });
-}
-
-/** Guided filter coefficients: output = a * guide + b. Leaves p unused afterwards. */
-void guided(const std::vector<float> &I, std::vector<float> p, int w, int h, int r, float eps,
-            std::vector<float> &a, std::vector<float> &b) {
-    size_t n = I.size();
-    std::vector<float> mI = I, II(n), Ip(n);
-    for (size_t i = 0; i < n; i++) II[i] = I[i] * I[i], Ip[i] = I[i] * p[i];
-    boxBlur(mI, w, h, r);
-    boxBlur(p, w, h, r);
-    boxBlur(II, w, h, r);
-    boxBlur(Ip, w, h, r);
-    a.resize(n);
-    b.resize(n);
-    for (size_t i = 0; i < n; i++) {
-        a[i] = (Ip[i] - mI[i] * p[i]) / (II[i] - mI[i] * mI[i] + eps);
-        b[i] = p[i] - a[i] * mI[i];
-    }
-    boxBlur(a, w, h, r);
-    boxBlur(b, w, h, r);
-}
-
-/** Bilinear lookup of a grid whose cells are s x s full-resolution pixels. */
-struct Sampler {
-    int x0, x1;
-    float f;
-    Sampler(int x, int s, int n) {
-        float g = (x + .5f) / s - .5f;
-        int i = int(std::floor(g));
-        f = g - i;
-        x0 = clampi(i, 0, n - 1);
-        x1 = clampi(i + 1, 0, n - 1);
-    }
-};
-inline float lerp2(const float *r0, const float *r1, const Sampler &sx, float fy) {
-    float a = r0[sx.x0] + (r0[sx.x1] - r0[sx.x0]) * sx.f;
-    float b = r1[sx.x0] + (r1[sx.x1] - r1[sx.x0]) * sx.f;
-    return a + (b - a) * fy;
-}
-std::vector<Sampler> samplers(int n, int s, int cells) {
-    std::vector<Sampler> v;
-    v.reserve(n);
-    for (int i = 0; i < n; i++) v.emplace_back(i, s, cells);
-    return v;
-}
-
-std::vector<float> shrinkLuma(const Image &img, int s, int &w, int &h) {
-    w = img.w / s;
-    h = img.h / s;
-    std::vector<float> o(size_t(w) * h);
-    parallelRows(h, 16, [&](int a, int b) {
-        for (int y = a; y < b; y++)
-            for (int x = 0; x < w; x++) {
-                int t = 0;
-                for (int j = 0; j < s; j++)
-                    for (int i = 0; i < s; i++) t += img.y()[size_t(y * s + j) * img.w + x * s + i];
-                o[size_t(y) * w + x] = t / (255.f * s * s);
-            }
-    });
-    return o;
-}
-
-}  // namespace
-
 void packYuv(const uint8_t *y, int yStride, const uint8_t *u, const uint8_t *v, int uvStride,
              int uvPixelStride, Image &out) {
     for (int r = 0; r < out.h; r++) std::memcpy(out.y() + size_t(r) * out.w, y + size_t(r) * yStride, out.w);
@@ -601,110 +378,6 @@ float planeNoise(const std::vector<float> &p, int w, int h) {
     return std::sqrt(*it) / 6.f * 1.1f;
 }
 
-struct Fp {
-    int w, h;
-    std::vector<float> d;
-};
-Fp halfF(const Fp &a) {
-    Fp o{a.w / 2, a.h / 2, std::vector<float>(size_t(a.w / 2) * (a.h / 2))};
-    parallelRows(o.h, 32, [&](int s, int e) {
-        for (int y = s; y < e; y++)
-            for (int x = 0; x < o.w; x++) {
-                const float *p = &a.d[size_t(2 * y) * a.w + 2 * x], *q = p + a.w;
-                o.d[size_t(y) * o.w + x] = (p[0] + p[1] + q[0] + q[1]) * .25f;
-            }
-    });
-    return o;
-}
-/** Bilinear enlargement by two, matching halfF. */
-Fp twice(const Fp &a, int w, int h) {
-    Fp o{w, h, std::vector<float>(size_t(w) * h)};
-    parallelRows(h, 32, [&](int s, int e) {
-        for (int y = s; y < e; y++) {
-            int y0 = clampi((y - 1) >> 1, 0, a.h - 1), y1 = clampi(y0 + ((y == 0) ? 0 : 1), 0, a.h - 1);
-            float fy = (y & 1) ? .25f : .75f;
-            const float *p = &a.d[size_t(y0) * a.w], *q = &a.d[size_t(y1) * a.w];
-            for (int x = 0; x < w; x++) {
-                int x0 = clampi((x - 1) >> 1, 0, a.w - 1), x1 = clampi(x0 + ((x == 0) ? 0 : 1), 0, a.w - 1);
-                float fx = (x & 1) ? .25f : .75f;
-                float t = p[x0] + (p[x1] - p[x0]) * fx, b = q[x0] + (q[x1] - q[x0]) * fx;
-                o.d[size_t(y) * w + x] = t + (b - t) * fy;
-            }
-        }
-    });
-    return o;
-}
-
-/**
- * Non-local means over several planes sharing one set of weights. Averages places that look alike,
- * which keeps hair and fabric where a plain blur would smear them. scale[i] converts plane i to
- * units of its own grain.
- */
-void nlm(std::vector<Fp *> planes, const std::vector<float> &scale, int search, float h2) {
-    const int w = planes[0]->w, h = planes[0]->h, P = 1, C = int(planes.size());
-    std::vector<std::vector<float>> out(C, std::vector<float>(size_t(w) * h));
-    parallelRows((h + 31) / 32, 1, [&](int a, int b) {
-        for (int t = a; t < b; t++) {
-            const int y0 = t * 32, y1 = std::min(h, y0 + 32), H = y1 - y0;
-            const int eh = H + 2 * P;
-            std::vector<float> diff(size_t(w + 2 * P) * eh), sum(size_t(w) * H * C, 0.f), ws(size_t(w) * H, 0.f), col(w + 2 * P);
-            for (int dy = -search; dy <= search; dy++)
-                for (int dx = -search; dx <= search; dx++) {
-                    if (dx * dx + dy * dy > search * search + 1) continue;
-                    if (dx || dy) {
-                        for (int j = 0; j < eh; j++) {
-                            int yy = clampi(y0 + j - P, 0, h - 1), y2 = clampi(yy + dy, 0, h - 1);
-                            float *o = &diff[size_t(j) * (w + 2 * P)];
-                            std::fill(o, o + w + 2 * P, 0.f);
-                            for (int c = 0; c < C; c++) {
-                                const float *p = &planes[c]->d[size_t(yy) * w], *q = &planes[c]->d[size_t(y2) * w];
-                                const float k = scale[c] * scale[c];
-                                const int l = std::max(0, -dx), r = std::min(w, w - dx);
-                                for (int x = l; x < r; x++) {
-                                    float d = p[x] - q[x + dx];
-                                    o[x + P] += d * d * k;
-                                }
-                                for (int x = 0; x < l; x++) o[x + P] += 1e3f;
-                                for (int x = r; x < w; x++) o[x + P] += 1e3f;
-                            }
-                        }
-                    }
-                    for (int j = 0; j < H; j++) {
-                        int y2 = clampi(y0 + j + dy, 0, h - 1);
-                        const float *d0 = &diff[size_t(j) * (w + 2 * P)], *d1 = d0 + w + 2 * P, *d2 = d1 + w + 2 * P;
-                        float *W = &ws[size_t(j) * w];
-                        if (dx || dy)
-                            for (int x = 0; x < w + 2 * P; x++) col[x] = d0[x] + d1[x] + d2[x];
-                        const int l = std::max(0, -dx), r = std::min(w, w - dx);
-                        for (int x = l; x < r; x++) {
-                            // Expected distance between two noisy copies of the same patch is 2 per plane.
-                            float v = (dx || dy) ? (col[x] + col[x + 1] + col[x + 2]) / 9.f - 2.f * C : 0.f;
-                            v = v > 0 ? v * h2 : 0.f;
-                            float g = v >= 4 ? 0.f : (1 - v * .25f) * (1 - v * .25f);
-                            g *= g;
-                            W[x] += g;
-                            for (int c = 0; c < C; c++) sum[(size_t(j) + size_t(c) * H) * w + x] += g * planes[c]->d[size_t(y2) * w + x + dx];
-                        }
-                    }
-                }
-            for (int c = 0; c < C; c++)
-                for (int j = 0; j < H; j++)
-                    for (int x = 0; x < w; x++)
-                        out[c][size_t(y0 + j) * w + x] = sum[(size_t(j) + size_t(c) * H) * w + x] / ws[size_t(j) * w + x];
-        }
-    });
-    for (int c = 0; c < C; c++) planes[c]->d.swap(out[c]);
-}
-
-/** Keeps the part of a detail layer that stands above the grain. */
-void shrink(Fp &detail, float sigma, float keepGrain) {
-    std::vector<float> e(detail.d.size());
-    for (size_t i = 0; i < e.size(); i++) e[i] = detail.d[i] * detail.d[i];
-    boxBlur(e, detail.w, detail.h, 2);
-    const float s2 = sigma * sigma;
-    for (size_t i = 0; i < e.size(); i++) detail.d[i] *= std::max(keepGrain, clampf((e[i] - 1.3f * s2) / (e[i] + 1e-9f), 0, 1));
-}
-
 Fp lumaOf(const Image &img) {
     Fp y{img.w, img.h, std::vector<float>(size_t(img.w) * img.h)};
     for (size_t i = 0; i < y.d.size(); i++) y.d[i] = img.y()[i] / 255.f;
@@ -718,11 +391,11 @@ float noiseLevel(const Image &img) {
     return 255 * planeNoise(h.d, h.w, h.h);
 }
 
-void denoise(Image &img, float strength) {
-    const int w = img.w, h = img.h;
-    Fp y0 = lumaOf(img), y1 = halfF(y0);
-    Fp cr{w / 2, h / 2, std::vector<float>(size_t(w / 2) * (h / 2))}, cb = cr;
-    for (size_t i = 0; i < cr.d.size(); i++) cr.d[i] = img.vu()[2 * i] / 255.f, cb.d[i] = img.vu()[2 * i + 1] / 255.f;
+void denoisePlanes(Fp &y0, Fp &cr, Fp &cb, float strength, const Fp *rel) {
+    const int w = y0.w, h = y0.h;
+    Fp y1 = halfF(y0), rel2, rel3;
+    if (rel) rel2 = halfF(*rel), rel3 = halfF(rel2);
+    const Fp *q2 = rel ? &rel2 : nullptr, *q3 = rel ? &rel3 : nullptr;
     const float s1 = planeNoise(y1.d, y1.w, y1.h) * strength;
     auto minus = [](Fp &a, const Fp &b) { for (size_t i = 0; i < a.d.size(); i++) a.d[i] -= b.d[i]; };
     auto plus = [](Fp &a, const Fp &b) { for (size_t i = 0; i < a.d.size(); i++) a.d[i] += b.d[i]; };
@@ -737,15 +410,19 @@ void denoise(Image &img, float strength) {
         Fp y2 = halfF(y1), e1 = y1;
         minus(e1, twice(y2, y1.w, y1.h));
         const float s2 = std::max(planeNoise(y2.d, y2.w, y2.h) * strength, s1 * .3f);
-        nlm({&y2}, {1 / s2}, 3, .5f);
-        nlm({&y1n}, {1 / s1}, 4, .45f);
+        nlm({&y2}, {1 / s2}, 3, .5f, q2);
+        nlm({&y1n}, {1 / s1}, 4, .45f, rel);
         // Blotches larger than the search window come from the quarter-size version.
         Fp low = halfF(y1n);
         minus(low, y2);
         Fp up = twice(low, y1.w, y1.h);
         for (size_t i = 0; i < y1n.d.size(); i++) y1n.d[i] -= up.d[i] * .6f;
     }
-    shrink(d0, sd * .75f, .12f);  // a trace of grain looks natural, none looks like plastic
+    {
+        Fp full;
+        if (rel) full = twice(*rel, w, h);
+        shrink(d0, sd * .75f, .12f, rel ? &full : nullptr);
+    }  // a trace of grain looks natural, none looks like plastic
     Fp yo = twice(y1n, w, h);
     plus(yo, d0);
 
@@ -756,25 +433,34 @@ void denoise(Image &img, float strength) {
     minus(db, twice(b1, cb.w, cb.h));
     const float nr = std::max(.0015f, planeNoise(cr.d, cr.w, cr.h)), nb = std::max(.0015f, planeNoise(cb.d, cb.w, cb.h));
     const float mr = std::max(.002f, planeNoise(r1.d, r1.w, r1.h)), mb = std::max(.002f, planeNoise(b1.d, b1.w, b1.h));
-    nlm({&r1, &b1, &y2g}, {.6f / mr, .6f / mb, .35f / std::max(.004f, s1)}, 6, .35f);
+    nlm({&r1, &b1, &y2g}, {.6f / mr, .6f / mb, .35f / std::max(.004f, s1)}, 6, .35f, q2);
     Fp r2 = halfF(r1), b2 = halfF(b1), y3 = halfF(y2g);
     Fp er = r1, eb = b1;
     minus(er, twice(r2, r1.w, r1.h));
     minus(eb, twice(b2, b1.w, b1.h));
-    nlm({&r2, &b2, &y3}, {.5f / mr, .5f / mb, .35f / std::max(.004f, s1)}, 5, .35f);
+    nlm({&r2, &b2, &y3}, {.5f / mr, .5f / mb, .35f / std::max(.004f, s1)}, 5, .35f, q3);
     r1 = twice(r2, r1.w, r1.h);
     b1 = twice(b2, b1.w, b1.h);
-    shrink(er, mr * .8f, 0);
-    shrink(eb, mb * .8f, 0);
+    shrink(er, mr * .8f, 0, q2);
+    shrink(eb, mb * .8f, 0, q2);
     plus(r1, er);
     plus(b1, eb);
-    shrink(dr, nr * 1.6f * strength, 0);
-    shrink(db, nb * 1.6f * strength, 0);
+    shrink(dr, nr * 1.6f * strength, 0, rel);
+    shrink(db, nb * 1.6f * strength, 0, rel);
     Fp ro = twice(r1, cr.w, cr.h), bo = twice(b1, cb.w, cb.h);
     plus(ro, dr);
     plus(bo, db);
-    for (size_t i = 0; i < yo.d.size(); i++) img.y()[i] = u8(yo.d[i] * 255);
-    for (size_t i = 0; i < ro.d.size(); i++) img.vu()[2 * i] = u8(ro.d[i] * 255), img.vu()[2 * i + 1] = u8(bo.d[i] * 255);
+    y0.d.swap(yo.d);
+    cr.d.swap(ro.d);
+    cb.d.swap(bo.d);
+}
+
+void denoise(Image &img, float strength) {
+    Fp y = lumaOf(img), cr{img.w / 2, img.h / 2, std::vector<float>(size_t(img.w / 2) * (img.h / 2))}, cb = cr;
+    for (size_t i = 0; i < cr.d.size(); i++) cr.d[i] = img.vu()[2 * i] / 255.f, cb.d[i] = img.vu()[2 * i + 1] / 255.f;
+    denoisePlanes(y, cr, cb, strength);
+    for (size_t i = 0; i < y.d.size(); i++) img.y()[i] = u8(y.d[i] * 255);
+    for (size_t i = 0; i < cr.d.size(); i++) img.vu()[2 * i] = u8(cr.d[i] * 255), img.vu()[2 * i + 1] = u8(cb.d[i] * 255);
 }
 
 void finish(Image &img, const Look &k) {
@@ -883,6 +569,38 @@ void finish(Image &img, const Look &k) {
                 img.vu()[size_t(y) * w + 2 * x + 1] = u8(cb * g + 128);
             }
     });
+}
+
+float mismatch(const Image &a, const Image &b) {
+    constexpr int C = 16, R = 12;
+    auto grid = [&](const Image &i, float *o) {
+        for (int r = 0; r < R; r++)
+            for (int c = 0; c < C; c++) {
+                double y = 0, v = 0, u = 0;
+                int n = 0;
+                for (int j = r * i.h / R / 2; j < (r + 1) * i.h / R / 2; j += 4)
+                    for (int k = c * i.w / C / 2; k < (c + 1) * i.w / C / 2; k += 4, n++) {
+                        const uint8_t *q = i.vu() + size_t(j) * i.w + 2 * k;
+                        y += i.y()[size_t(2 * j) * i.w + 2 * k], v += q[0], u += q[1];
+                    }
+                float *p = o + 3 * (r * C + c);
+                p[0] = float(y / n), p[1] = float(v / n) - 128, p[2] = float(u / n) - 128;
+            }
+    };
+    float A[C * R * 3], B[C * R * 3];
+    grid(a, A), grid(b, B);
+    double ma = 0, mb = 0;
+    for (int i = 0; i < C * R; i++) ma += A[3 * i], mb += B[3 * i];
+    ma /= C * R, mb /= C * R;
+    double ab = 0, aa = 0, bb = 0, hue = 0;
+    for (int i = 0; i < C * R; i++) {
+        const double p = A[3 * i] - ma, q = B[3 * i] - mb;
+        ab += p * q, aa += p * p, bb += q * q;
+        hue += std::hypot(A[3 * i + 1] - B[3 * i + 1], A[3 * i + 2] - B[3 * i + 2]);
+    }
+    // A flat scene has no light pattern to compare.
+    const double shape = aa < 16 * C * R || bb < 16 * C * R ? 0 : 1 - ab / std::sqrt(aa * bb);
+    return float(std::max(shape / .25, hue / (C * R) / 26));
 }
 
 Image rotated(const Image &in, int deg) {

@@ -33,7 +33,7 @@ class LogicTest {
     @Test fun veryDimStaysWithinLampPulses() {
         for (v in listOf(0.0, 600.0, 3000.0)) {
             val s = pick(3.0, v).seconds
-            assertTrue("$s", listOf(1 / 100.0, 1 / 50.0).any { kotlin.math.abs(it - s) < 1e-9 })
+            assertTrue("$s", (1..4).any { kotlin.math.abs(it / 100.0 - s) < 1e-9 })
         }
     }
 
@@ -114,5 +114,22 @@ class LogicTest {
         val c = Vision.around(m, 10)
         assertEquals(.364f, c.l, .001f); assertEquals(.736f, c.r, .001f)
         assertEquals(.244f, c.t, .001f); assertEquals(1f, c.b, 0f)
+    }
+
+    @Test fun nightModeComesOnInADimRoomAndGathersMoreLight() {
+        val dim = 26.5 / 400 * 2.5 // two and a half times darker than the evening room
+        assertFalse(ExposureProgram.isNight(26.5 / 400, 50, false))
+        assertTrue(ExposureProgram.isNight(dim, 50, false))
+        assertTrue("does not flicker on and off", ExposureProgram.isNight(dim * .7, 50, true))
+        assertFalse(ExposureProgram.isNight(dim * .7, 50, false))
+        assertEquals(3 / 100.0, ExposureProgram.choose(dim, 50.0, s24, 50).seconds, 1e-9)
+        assertEquals("a child on the move", 1 / 100.0, ExposureProgram.choose(dim, 700.0, s24, 50).seconds, 1e-9)
+        assertEquals(12, ExposureProgram.rawCount(2000, false, true))
+    }
+
+    @Test fun frameClockIsRecognisedWhateverThePhoneClaims() {
+        val nano = 5_000_000_000_000L; val boot = nano + 7_200_000_000_000L // two hours asleep since start
+        assertEquals(7_200_000_000_000L, FrameClock.offset(boot - 60_000_000, nano, boot))
+        assertEquals(0L, FrameClock.offset(nano - 60_000_000, nano, boot))
     }
 }

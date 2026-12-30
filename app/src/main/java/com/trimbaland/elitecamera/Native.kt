@@ -14,6 +14,13 @@ object Native {
     external fun sharpness(y: ByteBuffer, stride: Int, w: Int, h: Int, l: Int, t: Int, r: Int, b: Int): Float
     external fun smallLuma(y: ByteBuffer, stride: Int, w: Int, h: Int, out: ByteBuffer, sw: Int, sh: Int)
     external fun motion(prev: ByteBuffer, cur: ByteBuffer, w: Int, h: Int, l: Int, t: Int, r: Int, b: Int): Float
+    external fun packRaw(b: ByteBuffer, stride: Int, w: Int, h: Int): Long
+    external fun freeRaw(h: Long)
+    /** [k]: pattern, black x4, white, white balance x4, colour matrix x9, night. [info] receives gain, frames merged and grain. */
+    external fun develop(raw: LongArray, k: FloatArray, shade: FloatArray?, sw: Int, sh: Int, info: FloatArray): Long
+    /** 0 when two pictures show the same light and colour, 0.5 or more when one of them must be wrong. */
+    external fun mismatch(a: Long, b: Long): Float
+    external fun quick(y: ByteBuffer, yStride: Int, u: ByteBuffer, v: ByteBuffer, uvStride: Int, uvPixelStride: Int, w: Int, h: Int, out: Bitmap)
     external fun merge(frames: LongArray, ref: Int): Long
     external fun deflicker(frames: LongArray): Float
     external fun denoise(h: Long, strength: Float)

@@ -78,6 +78,12 @@ struct Patch {
  */
 Focus focusMap(const Image &img, Patch people, Patch matte, const float *near, int nw, int nh);
 
+/**
+ * How differently two pictures of the same scene are lit and coloured, 0 for alike and 1 or more for unrelated.
+ * Overall brightness does not count.
+ */
+float mismatch(const Image &a, const Image &b);
+
 /** Turns the picture clockwise by 0, 90, 180 or 270 degrees. */
 Image rotated(const Image &in, int degrees);
 

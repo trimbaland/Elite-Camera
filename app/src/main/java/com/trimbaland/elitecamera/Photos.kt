@@ -31,6 +31,8 @@ data class Photo(
     val aperture: Float, val time: Long, val hasPerson: Boolean, val finish: Finish,
     /** Chosen by the app: subject brightening, and blur as a share of the picture's long side. */
     val lift: Float = 1f, val radius: Float = 0f,
+    /** Developed from sensor data, which needs a different finish. */
+    val raw: Boolean = false,
 ) {
     val original get() = File(dir, "original.jpg")
     val focus get() = File(dir, "focus.bin")
@@ -40,32 +42,37 @@ class PhotoLab(private val context: Context) {
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "lab") }
     private val vision = Vision(context)
     private val root = File(context.filesDir, "shots").apply { mkdirs() }
-    private val heldFrames = AtomicInteger()
+    private val heldMegabytes = AtomicInteger()
     val waiting = AtomicInteger()
     @Volatile var onIdle: () -> Unit = {}
 
-    /** About 19 MB each at full size. */
-    fun hasRoom() = heldFrames.get() < 14
+    /** Called when a raw picture did not match the phone's own version of the same frame. */
+    @Volatile var onRawFault: () -> Unit = {}
+    @Volatile var lastNote = "none"; private set
+
+    fun hasRoom() = heldMegabytes.get() < 300
 
     fun develop(shot: Shot, finish: Finish, done: (Result<Photo>) -> Unit) {
         waiting.incrementAndGet()
-        heldFrames.addAndGet(shot.frames.size)
+        val held = shot.frames.size * 19 + (shot.raw?.frames?.size ?: 0) * 25
+        heldMegabytes.addAndGet(held)
         worker.execute {
             done(runCatching { developNow(shot, finish) }.onFailure { Log.e("EliteCamera", "develop", it) })
-            heldFrames.addAndGet(-shot.frames.size)
+            heldMegabytes.addAndGet(-held)
             if (waiting.decrementAndGet() == 0) onIdle()
         }
     }
 
     private fun developNow(shot: Shot, finish: Finish): Photo {
-        val merged = try {
+        val developed = shot.raw?.let { developRaw(it, shot) } ?: 0L
+        val merged = if (developed != 0L) developed.also { shot.frames.forEach(Native::free) } else try {
             if (shot.frames.size > 2) Native.deflicker(shot.frames)
             if (shot.frames.size > 1) Native.merge(shot.frames, 0) else shot.frames[0]
         } finally {
             if (shot.frames.size > 1) shot.frames.forEach(Native::free)
         }
         val upright = try {
-            Native.denoise(merged, 1f)
+            if (developed == 0L) Native.denoise(merged, 1f)
             Native.rotate(merged, shot.rotation)
         } finally {
             Native.free(merged)
@@ -74,12 +81,31 @@ class PhotoLab(private val context: Context) {
             val dir = File(root, "%d-%d".format(shot.wallTime, System.nanoTime() % 100000)).apply { mkdirs() }
             // The untouched original is on disk before anything clever happens to it.
             File(dir, "original.jpg").outputStream().use { writeJpeg(upright, 97, it) }
-            val rough = Photo(dir, Uri.EMPTY, 0, shot.exposure.iso, shot.exposure.seconds, shot.focalMm, shot.aperture, shot.wallTime, false, finish)
+            val rough = Photo(dir, Uri.EMPTY, 0, shot.exposure.iso, shot.exposure.seconds, shot.focalMm, shot.aperture, shot.wallTime, false, finish, raw = developed != 0L)
             save(rough) // enough for rescue() to finish the job if the app is closed before the end
             return complete(upright, rough)
         } finally {
             Native.free(upright)
         }
+    }
+
+    /** Returns 0 if the raw data gave nothing usable. Always lets go of the raw frames. */
+    private fun developRaw(r: RawShot, shot: Shot): Long {
+        val info = FloatArray(3)
+        val t = System.nanoTime()
+        val image = try {
+            runCatching { Native.develop(r.frames, r.k, r.shade, r.sw, r.sh, info) }.onFailure { Log.e("EliteCamera", "raw", it) }.getOrDefault(0L)
+        } finally {
+            r.frames.forEach(Native::freeRaw)
+        }
+        if (image == 0L) return 0
+        val off = Native.mismatch(image, shot.frames[0])
+        lastNote = "raw ${r.frames.size} frames, %.1f merged, gain %.1f, grain %.4f, mismatch %.2f, %d ms".format(info[1], info[0], info[2], off, (System.nanoTime() - t) / 1_000_000)
+        if (off < .5f) return image
+        Log.w("EliteCamera", "raw picture rejected: $lastNote")
+        Native.free(image)
+        onRawFault()
+        return 0
     }
 
     /** [upright] is the original, turned the right way up. */
@@ -91,7 +117,7 @@ class PhotoLab(private val context: Context) {
         // Nobody found, or the whole frame claimed: a blur would be a guess, so leave the photo alone.
         val person = share in .012f..0.9f
         if (person) rough.focus.writeBytes(vision.focus(upright, found!!))
-        val draft = rough.copy(hasPerson = person, lift = lift(found?.faceLuma), radius = if (person) radius(share, unsure) else 0f)
+        val draft = rough.copy(hasPerson = person, lift = lift(found?.faceLuma, rough.raw), radius = if (person) radius(share, unsure) else 0f)
         val out = render(upright, draft, rough.finish)
         val photo = try { draft.copy(uri = publish(out, draft, null)) } finally { Native.free(out) }
         save(photo)
@@ -117,8 +143,8 @@ class PhotoLab(private val context: Context) {
     }
 
     /** Faces that came out dark are lifted, but only so far: skin is meant to differ between people. */
-    private fun lift(face: Float?): Float {
-        val x = face ?: return 1.12f
+    private fun lift(face: Float?, raw: Boolean): Float {
+        val x = face ?: return if (raw) 1f else 1.12f
         val goal = .6f
         return (goal * (1 - x) / (x * (1 - goal))).coerceIn(1f, 1.45f)
     }
@@ -133,7 +159,8 @@ class PhotoLab(private val context: Context) {
     private fun render(source: Long, p: Photo, f: Finish): Long {
         val copy = Native.merge(longArrayOf(source), 0)
         val c = f.colour * 2
-        Native.finish(copy, .25f * c, .22f * c, .45f * c, .6f, .5f * minOf(1f, c), 1 + (p.lift - 1) * minOf(1f, c))
+        if (p.raw) Native.finish(copy, 0f, .42f * c, .5f * c, .6f, .35f * minOf(1f, c), 1 + (p.lift - 1) * minOf(1f, c))
+        else Native.finish(copy, .25f * c, .22f * c, .45f * c, .6f, .5f * minOf(1f, c), 1 + (p.lift - 1) * minOf(1f, c))
         if (!p.hasPerson || f.blur < .02f) return copy
         // Photos from version 0.1 have no focus data yet.
         if (!p.focus.exists()) p.focus.writeBytes(vision.focus(source, vision.find(source)))
@@ -203,6 +230,10 @@ class PhotoLab(private val context: Context) {
                 val at = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(p.time))
                 setAttribute(ExifInterface.TAG_DATETIME, at)
                 setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, at)
+                // Without the time zone the gallery guesses it from when the file was last touched, and files edits under the wrong hour.
+                val zone = SimpleDateFormat("XXX", Locale.US).format(Date(p.time)).let { if (it == "Z") "+00:00" else it }
+                setAttribute(ExifInterface.TAG_OFFSET_TIME, zone)
+                setAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL, zone)
                 saveAttributes()
             }
             val r = context.contentResolver
@@ -229,14 +260,14 @@ class PhotoLab(private val context: Context) {
         put("uri", p.uri.toString()); put("rotation", p.rotation); put("iso", p.iso); put("seconds", p.seconds)
         put("focal", p.focal.toDouble()); put("aperture", p.aperture.toDouble()); put("time", p.time); put("person", p.hasPerson)
         put("blur", p.finish.blur.toDouble()); put("colour", p.finish.colour.toDouble())
-        put("lift", p.lift.toDouble()); put("radius", p.radius.toDouble())
+        put("lift", p.lift.toDouble()); put("radius", p.radius.toDouble()); put("raw", p.raw)
     }.toString())
 
     private fun load(dir: File): Photo? = runCatching {
         val j = JSONObject(File(dir, "info.json").readText())
         Photo(dir, Uri.parse(j.getString("uri")), j.getInt("rotation"), j.getInt("iso"), j.getDouble("seconds"), j.getDouble("focal").toFloat(),
             j.getDouble("aperture").toFloat(), j.getLong("time"), j.getBoolean("person"), Finish(j.getDouble("blur").toFloat(), j.getDouble("colour").toFloat()),
-            j.optDouble("lift", 1.1).toFloat(), j.optDouble("radius", .01).toFloat())
+            j.optDouble("lift", 1.1).toFloat(), j.optDouble("radius", .01).toFloat(), j.optBoolean("raw"))
     }.getOrNull()
 
     companion object { const val KEEP = 60 }

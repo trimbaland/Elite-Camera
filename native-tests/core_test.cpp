@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <random>
 #include "core.h"
+#include "raw.h"
 using namespace elite;
 static int fails = 0;
 #define CHECK(c, ...) do { bool ok = (c); printf("%s  ", ok ? "ok  " : "FAIL"); printf(__VA_ARGS__); puts(""); fails += !ok; } while (0)
@@ -125,6 +126,50 @@ int main() {
 std::vector<float> m(64 * 64, 0), d(64 * 64, 1); for (int y = 18; y < 38; y++) for (int x = 15; x < 29; x++) m[y * 64 + x] = 1, d[y * 64 + x] = 4;
         bokeh(o, focusMap(o, {m.data(), 64, 0, 0, 1, 1}, {m.data(), 64, 0, 0, 1, 1}, d.data(), 64, 64), .014f, z); double t3 = now();
         printf("12MP here: merge 4 frames %.2fs, denoise %.2fs, finish %.2fs, blur %.2fs\n", t1 - t0, t15 - t1, t2 - t15, t3 - t2);
+    }
+    {   // raw: a dim scene through a sensor, with phone shake in fractions of a pixel and a child crossing
+        const int W = 768, H = 576, N = 6;
+        const float gain[4] = {1.9f, 1, 1, 1.6f};
+        auto shot = [&](float dx, float dy, int cx, int seed, bool noisy) {
+            std::mt19937 g(seed); std::normal_distribution<float> G(0, 1);
+            std::vector<uint16_t> r(size_t(W) * H);
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                bool in = x >= cx && x < cx + 140 && y >= 200 && y < 340;
+                float u = x + dx, v = y + dy;
+                float t = in ? .5f + .3f * std::sin((x - cx) / 6.f) * std::cos((y - 200) / 5.f) : .45f + .25f * std::sin(u / 7) * std::cos(v / 9) + .2f * std::sin((u + v) / 23);
+                const float col[3] = {in ? .8f : .5f, .5f, in ? .25f : .6f};
+                const bool ry = !(y & 1), rx = !(x & 1);
+                const int c = ry && rx ? 0 : !ry && !rx ? 2 : 1;
+                float e = .06f * t * col[c] / (c == 0 ? gain[0] : c == 2 ? gain[3] : 1);
+                if (noisy) e += G(g) * std::sqrt(6e-4f * e + 2e-6f);
+                r[size_t(y) * W + x] = uint16_t(std::lround(std::min(1023.f, std::max(0.f, 64 + e * 959))));
+            }
+            return r;
+        };
+        RawFormat f; f.w = W, f.h = H;
+        for (float &b : f.black) b = 64;
+        std::copy(gain, gain + 4, f.gain);
+        std::vector<std::vector<uint16_t>> raw; std::vector<const uint16_t *> p;
+        for (int i = 0; i < N; i++) raw.push_back(shot(1.3f * i, -.7f * i, 200 + 30 * i, i + 1, true));
+        for (auto &r : raw) p.push_back(r.data());
+        auto c = shot(0, 0, 200, 0, false);
+        Developed clean = develop({c.data()}, 0, f, false), one = develop({p[0]}, 0, f, false), all = develop(p, 0, f, false);
+        // Brightness is chosen per picture, so compare after matching it.
+        auto err = [&](const Image &a, Rect r) {
+            double sa = 0, sb = 0; for (int y = r.t; y < r.b; y++) for (int x = r.l; x < r.r; x++) sa += a.y()[y * a.w + x], sb += clean.image.y()[y * a.w + x];
+            double k = sb / sa, s = 0; for (int y = r.t; y < r.b; y++) for (int x = r.l; x < r.r; x++) { double d = a.y()[y * a.w + x] * k - clean.image.y()[y * a.w + x]; s += d * d; }
+            return std::sqrt(s / (r.r - r.l) / (r.b - r.t));
+        };
+        Rect wall{40, 40, 700, 180}, child{210, 210, 330, 330}, path{360, 210, 520, 330};
+        CHECK(err(all.image, wall) < .75 * err(one.image, wall), "raw wall error %.1f -> %.1f with %d frames", err(one.image, wall), err(all.image, wall), N);
+        CHECK(err(all.image, child) <= 1.05 * err(one.image, child), "raw moving child %.1f -> %.1f", err(one.image, child), err(all.image, child));
+        CHECK(err(all.image, path) <= 1.05 * err(one.image, path), "raw path of the child %.1f -> %.1f (no ghost)", err(one.image, path), err(all.image, path));
+        CHECK(all.merged > 4, "%.1f of %d frames used", all.merged, N);
+        const uint8_t *q = all.image.vu() + size_t(135) * W + 270, *b = all.image.vu() + size_t(50) * W + 600;
+        CHECK(q[0] > 140 && q[1] < 120 && b[1] > 128, "raw colours: orange child (%d,%d), bluish wall (%d,%d)", q[0], q[1], b[0], b[1]);
+        CHECK(mismatch(all.image, clean.image) < .3f, "raw matches the real scene (%.2f)", mismatch(all.image, clean.image));
+        RawFormat bad = f; bad.cfa = 3; Developed w2 = develop({p[0]}, 0, bad, false);
+        CHECK(mismatch(w2.image, clean.image) > .5f, "wrong colour layout is noticed (%.2f)", mismatch(w2.image, clean.image));
     }
     printf("%d failures\n", fails);
     return fails != 0;

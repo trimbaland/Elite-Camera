@@ -47,6 +47,10 @@ class MainActivity : ComponentActivity() {
     private var index by mutableIntStateOf(0)
     private var review by mutableStateOf(ReviewUi())
     private var previewTicket = 0
+    /** The newest shot, as it looked when taken, until its finished version is ready. */
+    private var pending by mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
+    private var pages by mutableStateOf(mapOf<java.io.File, androidx.compose.ui.graphics.ImageBitmap>())
+    private var zoomMove: android.animation.ValueAnimator? = null
 
     private var holder: SurfaceHolder? = null
     private var front = false
@@ -60,7 +64,23 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(dark, dark)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         ui = ui.copy(depth = prefs.getBoolean("blurOn", true))
-        engine = CameraEngine(this, { l -> runOnUiThread { showLive(l) } }, ::develop, { p -> runOnUiThread { ui = ui.copy(problem = p) } })
+        engine = CameraEngine(this, { l -> runOnUiThread { showLive(l) } }, ::develop, { p -> runOnUiThread { ui = ui.copy(problem = p) } },
+            { b -> runOnUiThread { pending = b.asImageBitmap(); ui = ui.copy(thumb = pending) } }, { h -> runOnUiThread { ui = ui.copy(holding = h) } })
+        engine.rawAllowed = prefs.getInt("rawFault", 0) != packageManager.getPackageInfo(packageName, 0).longVersionCode.toInt()
+        lab.onRawFault = {
+            prefs.edit().putInt("rawFault", packageManager.getPackageInfo(packageName, 0).longVersionCode.toInt()).apply()
+            runOnUiThread { engine.rawAllowed = false; openCamera() }
+        }
+        engine.onFault = {
+            runOnUiThread {
+                // Raw is the most demanding thing asked of the camera, so carry on without it. Twice, and it stays off.
+                if (engine.rawAllowed) {
+                    engine.rawAllowed = false
+                    if (prefs.getBoolean("rawCrashed", false)) lab.onRawFault() else prefs.edit().putBoolean("rawCrashed", true).apply()
+                }
+                openCamera()
+            }
+        }
         engine.roomForMore = lab::hasRoom
         tilt = object : OrientationEventListener(this) {
             override fun onOrientationChanged(d: Int) {
@@ -83,7 +103,7 @@ class MainActivity : ComponentActivity() {
     private fun Content() {
         if (!allowed) return NeedsCamera()
         val act = remember {
-            CameraActions(press = ::press, holdStart = { engine.bursting = true }, holdEnd = { engine.bursting = false }, zoom = ::zoomTo,
+            CameraActions(press = ::press, holdStart = { engine.bursting = true }, holdEnd = { engine.bursting = false }, zoom = { z -> if (ui.zooms.any { it == z }) glideTo(z) else { zoomMove?.cancel(); zoomTo(z) } },
                 focus = { x, y -> engine.tapFocus(x, y) }, toggleDepth = {
                     ui = ui.copy(depth = !ui.depth)
                     prefs.edit().putBoolean("blurOn", ui.depth).apply()
@@ -91,7 +111,9 @@ class MainActivity : ComponentActivity() {
                     front = !front
                     ui = ui.copy(zoom = 1f, live = LiveInfo())
                     openCamera()
-                }, review = { if (photos.isNotEmpty()) { index = 0; reviewing = true; load() } }, more = { settings = true })
+                }, review = { if (photos.isNotEmpty() || pending != null) { index = 0; reviewing = true; load() } }, more = { settings = true },
+                toggleNight = { engine.nightAllowed = !engine.nightAllowed; ui = ui.copy(nightOff = !engine.nightAllowed) },
+                brightness = engine::setBias)
         }
         CameraScreen(ui, act) { m -> Viewfinder(m) }
         if (settings) {
@@ -100,7 +122,9 @@ class MainActivity : ComponentActivity() {
         }
         if (reviewing) {
             BackHandler { if (review.adjusting) load() else reviewing = false }
-            ReviewScreen(review, remember { ReviewActions({ reviewing = false }, { f -> review = review.copy(finish = f) }, ::rerender, { review = review.copy(adjusting = true) }, ::saveEdit, ::share, ::delete, ::step) })
+            ReviewScreen(review.copy(count = photos.size, index = index, pending = pending.takeIf { !review.adjusting && index == 0 }), remember {
+                ReviewActions({ reviewing = false }, { f -> review = review.copy(finish = f) }, ::rerender, { review = review.copy(adjusting = true) }, ::saveEdit, ::share, ::delete, ::showPage)
+            }) { n -> photos.getOrNull(n)?.let { p -> LaunchedEffect(p.dir, p.finish) { fetch(p) }; pages[p.dir] } }
         }
     }
 
@@ -149,6 +173,16 @@ class MainActivity : ComponentActivity() {
         engine.setZoom(ui.zoom)
     }
 
+    /** Buttons glide to their zoom instead of jumping. */
+    private fun glideTo(z: Float) {
+        zoomMove?.cancel()
+        zoomMove = android.animation.ValueAnimator.ofFloat(kotlin.math.ln(ui.zoom), kotlin.math.ln(z)).apply {
+            duration = 260
+            addUpdateListener { zoomTo(if (it.animatedFraction >= 1f) z else kotlin.math.exp(it.animatedValue as Float)) }
+            start()
+        }
+    }
+
     private fun press() {
         window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
         ui = ui.copy(taken = 0)
@@ -160,8 +194,16 @@ class MainActivity : ComponentActivity() {
         val f = Finish(if (ui.depth) .5f else 0f, .5f)
         lab.develop(shot, f) { result ->
             runOnUiThread {
-                result.onSuccess { p -> photos = listOf(p) + photos.take(PhotoLab.KEEP - 1); if (reviewing) index++; showThumb(p) }
-                    .onFailure { ui = ui.copy(problem = "That photo could not be saved: ${it.message}") }
+                result.onSuccess { p -> 
+                    photos = listOf(p) + photos.take(PhotoLab.KEEP - 1)
+                    if (reviewing && index > 0) index++
+                    if (lab.waiting.get() == 0) {
+                        // Swap the quick view for the finished photo only once there is something to swap to.
+                        lab.preview(p, p.finish, 2) { b -> runOnUiThread { if (b != null) pages = pages + (p.dir to b.asImageBitmap()); pending = null; if (reviewing && !review.adjusting) load() } }
+                        showThumb(p)
+                    }
+                }
+                    .onFailure { pending = null; ui = ui.copy(problem = "That photo could not be saved: ${it.message}") }
                 ui = ui.copy(saving = lab.waiting.get())
             }
         }
@@ -176,31 +218,46 @@ class MainActivity : ComponentActivity() {
     // Review
 
     private fun load() {
-        val p = photos.getOrNull(index) ?: run { reviewing = false; return }
-        review = ReviewUi(null, p.finish, p.hasPerson)
-        rerender()
+        val p = photos.getOrNull(index)
+        if (p == null) { if (pending == null) reviewing = false; return }
+        previewTicket++
+        review = ReviewUi(finish = p.finish, hasPerson = p.hasPerson)
     }
 
+    /** Keeps the few photos around the one on screen ready. */
+    private fun fetch(p: Photo) {
+        if (p.dir in pages) return
+        lab.preview(p, p.finish, 2) { b ->
+            runOnUiThread {
+                if (b == null) return@runOnUiThread
+                val near = photos.filterIndexed { i, _ -> kotlin.math.abs(i - index) <= 2 }.map { it.dir }.toSet()
+                pages = pages.filterKeys { it in near } + (p.dir to b.asImageBitmap())
+            }
+        }
+    }
+
+    private fun showPage(n: Int) {
+        if (n == index || n !in photos.indices || review.adjusting) return
+        index = n
+        load()
+    }
+
+    /** Draws the photo again with the sliders as they stand. */
     private fun rerender() {
         val p = photos.getOrNull(index) ?: return
         val ticket = ++previewTicket
         lab.preview(p, review.finish, 2) { b ->
-            runOnUiThread { if (b != null && ticket == previewTicket) review = review.copy(image = b.asImageBitmap()) }
+            runOnUiThread { if (b != null && ticket == previewTicket && review.adjusting) review = review.copy(adjusted = b.asImageBitmap()) }
         }
-    }
-
-    private fun step(by: Int) {
-        val n = index + by
-        if (n in photos.indices && !review.adjusting) { index = n; load() }
     }
 
     private fun saveEdit() {
         val p = photos.getOrNull(index) ?: return
-        if (review.finish == p.finish) { review = review.copy(adjusting = false); return }
+        if (review.finish == p.finish) { load(); return }
         review = review.copy(busy = true)
         lab.update(p, review.finish) { r ->
             runOnUiThread {
-                r.onSuccess { q -> photos = photos.map { if (it.dir == p.dir) q else it }; review = review.copy(busy = false, adjusting = false); if (photos.firstOrNull() == q) showThumb(q) }
+                r.onSuccess { q -> photos = photos.map { if (it.dir == p.dir) q else it }; review.adjusted?.let { pages = pages + (p.dir to it) }; load(); if (photos.firstOrNull() == q) showThumb(q) }
                     .onFailure { review = review.copy(busy = false) }
             }
         }
@@ -226,7 +283,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun shareReport() = engine.report { t ->
-        runOnUiThread { startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t), "Share camera report")) }
+        runOnUiThread { startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "$t\nlast finish: ${lab.lastNote}"), "Share camera report")) }
     }.let { }
 
     override fun onKeyDown(code: Int, e: KeyEvent): Boolean {

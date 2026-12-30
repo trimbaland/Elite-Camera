@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include "core.h"
+#include "raw.h"
 
 using namespace elite;
 static Image *img(jlong h) { return reinterpret_cast<Image *>(h); }
@@ -48,6 +49,63 @@ FN(jfloat, deflicker)(JNIEnv *e, jobject, jlongArray hs) {
     std::vector<Image *> f;
     for (jlong x : h) f.push_back(img(x));
     return deflicker(f);
+}
+struct RawFrame { int w, h; std::vector<uint16_t> d; };
+FN(jlong, packRaw)(JNIEnv *e, jobject, jobject b, jint stride, jint w, jint h) {
+    w &= ~1, h &= ~1;
+    if (e->GetDirectBufferCapacity(b) < jlong(stride) * (h - 1) + w * 2) return 0;
+    auto *o = new RawFrame{w, h, std::vector<uint16_t>(size_t(w) * h)};
+    const uint8_t *p = buf(e, b);
+    for (int y = 0; y < h; y++) std::memcpy(&o->d[size_t(y) * w], p + size_t(y) * stride, size_t(w) * 2);
+    return reinterpret_cast<jlong>(o);
+}
+FN(void, freeRaw)(JNIEnv *, jobject, jlong h) { delete reinterpret_cast<RawFrame *>(h); }
+/** k: pattern, black x4, white, white balance x4, colour matrix x9, night. info receives gain, frames merged and grain. */
+FN(jlong, develop)(JNIEnv *e, jobject, jlongArray hs, jfloatArray k, jfloatArray shade, jint sw, jint sh, jfloatArray info) {
+    std::vector<jlong> h(e->GetArrayLength(hs));
+    e->GetLongArrayRegion(hs, 0, jsize(h.size()), h.data());
+    std::vector<const uint16_t *> p;
+    RawFormat f;
+    f.w = reinterpret_cast<RawFrame *>(h[0])->w, f.h = reinterpret_cast<RawFrame *>(h[0])->h;
+    for (jlong x : h) {
+        auto *r = reinterpret_cast<RawFrame *>(x);
+        if (r->w == f.w && r->h == f.h) p.push_back(r->d.data());
+    }
+    float v[20];
+    e->GetFloatArrayRegion(k, 0, 20, v);
+    f.cfa = int(v[0]), f.white = v[5];
+    std::copy(v + 1, v + 5, f.black);
+    std::copy(v + 6, v + 10, f.gain);
+    std::copy(v + 10, v + 19, f.ccm);
+    if (shade && sw > 1 && sh > 1 && e->GetArrayLength(shade) == sw * sh * 4) {
+        f.sw = sw, f.sh = sh;
+        f.shade.resize(size_t(sw) * sh * 4);
+        e->GetFloatArrayRegion(shade, 0, jsize(f.shade.size()), f.shade.data());
+    }
+    Developed d = develop(p, 0, f, v[19] > 0);
+    const float r[3] = {d.gain, d.merged, d.noise};
+    e->SetFloatArrayRegion(info, 0, 3, r);
+    return handle(new Image(std::move(d.image)));
+}
+FN(jfloat, mismatch)(JNIEnv *, jobject, jlong a, jlong b) { return mismatch(*img(a), *img(b)); }
+/** Fills an RGBA_8888 bitmap with a quick, plain copy of a camera frame. */
+FN(void, quick)(JNIEnv *e, jobject, jobject yb, jint ys, jobject ub, jobject vb, jint cs, jint ps, jint w, jint h, jobject bmp) {
+    AndroidBitmapInfo f;
+    void *p;
+    if (AndroidBitmap_getInfo(e, bmp, &f) || f.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || AndroidBitmap_lockPixels(e, bmp, &p)) return;
+    const uint8_t *Y = buf(e, yb), *U = buf(e, ub), *V = buf(e, vb);
+    auto c = [](float v) { return uint8_t(std::clamp(v + .5f, 0.f, 255.f)); };
+    for (int y = 0; y < int(f.height); y++) {
+        const int sy = int((y + .5f) * h / f.height);
+        uint8_t *o = static_cast<uint8_t *>(p) + size_t(y) * f.stride;
+        for (int x = 0; x < int(f.width); x++, o += 4) {
+            const int sx = int((x + .5f) * w / f.width);
+            const size_t i = size_t(sy / 2) * cs + size_t(sx / 2) * ps;
+            const float l = Y[size_t(sy) * ys + sx], v = V[i] - 128.f, u = U[i] - 128.f;
+            o[0] = c(l + 1.402f * v), o[1] = c(l - .344f * u - .714f * v), o[2] = c(l + 1.772f * u), o[3] = 255;
+        }
+    }
+    AndroidBitmap_unlockPixels(e, bmp);
 }
 FN(jlong, rotate)(JNIEnv *, jobject, jlong h, jint degrees) { return handle(new Image(rotated(*img(h), degrees))); }
 

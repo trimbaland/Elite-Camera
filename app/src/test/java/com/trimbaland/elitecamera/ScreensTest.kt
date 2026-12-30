@@ -16,7 +16,9 @@ import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.RoborazziOptions
 import com.github.takahirom.roborazzi.RoborazziTaskType
 import com.github.takahirom.roborazzi.captureRoboImage
+import androidx.compose.ui.platform.testTag
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -53,13 +55,52 @@ class ScreensTest {
         shot("dim")
     }
 
+    @Test fun nightShotUnderWay() {
+        var toggled = 0
+        camera(CameraUi(LiveInfo(Exposure(1 / 25.0, 800), night = true), holding = true, thumb = sample), CameraActions(toggleNight = { toggled++ }))
+        shot("night")
+        rule.onNodeWithText("Night").performClick()
+        rule.runOnIdle { assertEquals(1, toggled) }
+        rule.onNodeWithText("Hold still").assertExists()
+    }
+
+    @Test fun tapThenSlideChangesBrightness() {
+        val stops = mutableListOf<Float>()
+        var tapped = 0
+        rule.setContent {
+            CameraScreen(CameraUi(), CameraActions(focus = { _, _ -> tapped++ }, brightness = { stops += it })) { m -> Box(m.testTag("view")) }
+        }
+        val v = rule.onNodeWithTag("view")
+        v.performTouchInput { swipeUp() }
+        rule.runOnIdle { assertEquals(emptyList<Float>(), stops) } // nothing without a tap first
+        v.performTouchInput { click(center) }
+        rule.mainClock.advanceTimeBy(400)
+        v.performTouchInput { down(center); repeat(10) { moveBy(androidx.compose.ui.geometry.Offset(0f, -20f)) }; up() }
+        shot("brightness")
+        rule.runOnIdle { assertEquals(1, tapped); assertTrue("$stops", stops.last() > .5f) }
+    }
+
+    @Test fun newestPhotoShowsWhileFinishing() {
+        rule.setContent { ReviewScreen(ReviewUi(pending = sample ?: ImageBitmap(30, 40)), ReviewActions()) { null } }
+        shot("finishing")
+        rule.onNodeWithText("Finishing").assertExists()
+    }
+
+    @Test fun swipingShowsTheNextPhoto() {
+        var shown = 0
+        rule.setContent { ReviewScreen(ReviewUi(count = 3, index = shown), ReviewActions(show = { shown = it })) { ImageBitmap(30, 40) } }
+        rule.onAllNodesWithContentDescription("Photo")[0].performTouchInput { swipeLeft() }
+        rule.waitForIdle()
+        rule.runOnIdle { assertEquals(1, shown) }
+    }
+
     @Test fun reviewScreen() {
-        rule.setContent { ReviewScreen(ReviewUi(sample), ReviewActions()) }
+        rule.setContent { ReviewScreen(ReviewUi(), ReviewActions()) { sample } }
         shot("review")
     }
 
     @Test fun adjusting() {
-        rule.setContent { ReviewScreen(ReviewUi(sample, adjusting = true), ReviewActions()) }
+        rule.setContent { ReviewScreen(ReviewUi(adjusting = true), ReviewActions()) { sample } }
         shot("adjust")
     }
 
@@ -87,7 +128,7 @@ class ScreensTest {
         var pressed = 0
         rule.setContent {
             CameraScreen(CameraUi(), CameraActions(press = { pressed++ })) { Box(it) }
-            ReviewScreen(ReviewUi(sample), ReviewActions())
+            ReviewScreen(ReviewUi(), ReviewActions()) { sample }
         }
         rule.onAllNodes(isRoot())[0].performTouchInput { for (y in 0..19) for (x in 1..9) if (y !in 0..1) click(percentOffset(x / 10f, y / 20f + .02f)) }
         rule.runOnIdle { assertEquals(0, pressed) }

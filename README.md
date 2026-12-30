@@ -11,9 +11,14 @@ An Android camera for photographing small children who will not stay still. Buil
    moment that was on screen when the finger moved.
 3. **Grain is removed by merging, not smearing.** Neighbouring frames have lamp flicker evened out, are aligned and
    averaged. Areas that moved differently are left out, so there are no ghosts.
-4. **Depth of field from real depth.** On-device models find people, trace their outline down to the hair, and
+4. **Night mode turns itself on.** In low light the app gathers up to 12 frames around the press. The moon in the top
+   bar shows when it is on, and a tap turns it off.
+5. **Photos start from the raw sensor where the phone allows it.** Raw frames are aligned, merged and developed by
+   the app itself. If the phone offers no raw, or the result does not match the ordinary picture, the ordinary
+   frames are used instead.
+6. **Depth of field from real depth.** On-device models find people, trace their outline down to the hair, and
    estimate how far away everything is. Blur grows with distance as in a lens, and bright points bloom into discs.
-5. **Nothing to review.** Photos are finished in the background and go straight to the gallery. The untouched
+7. **Nothing to review.** Photos are finished in the background and go straight to the gallery. The untouched
    original is kept, so blur and colour can still be changed.
 
 The app has no internet permission. The last 60 originals stay in app storage. Finished photos go to
@@ -24,7 +29,9 @@ The app has no internet permission. The last 60 originals stay in app storage. F
 | Where | What |
 |---|---|
 | `app/src/main/cpp/core.cpp` | Sharpness, motion, flicker, frame merge, noise, colour, focus map, blur. No Android code. |
-| `Exposure.kt` | Shutter and ISO choice, light meter, frame choice. Pure logic. |
+| `app/src/main/cpp/raw.cpp` | Raw frames to a finished picture: align, merge, noise, colour, local tone |
+| `app/src/main/cpp/kit.h` | Helpers shared by the two |
+| `Exposure.kt` | Shutter and ISO choice, night mode, light meter, frame choice. Pure logic. |
 | `CameraEngine.kt` | Camera2 session, frame ring, focus on faces, presses and bursts |
 | `Vision.kt` | The three on-device models |
 | `Photos.kt` | Finishing, gallery, stored originals |

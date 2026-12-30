@@ -1,5 +1,6 @@
 package com.trimbaland.elitecamera
 
+import kotlin.math.ceil
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
@@ -21,6 +22,13 @@ enum class Freeze { FROZEN, FAIR, NEEDS_LIGHT }
  * Noise can be cleaned up by merging frames afterwards. Motion blur cannot.
  */
 object ExposureProgram {
+    /** One mains pulse would need more ISO than this: time for night mode. The lower figure is for leaving it. */
+    private const val NIGHT_IN = 1300
+    private const val NIGHT_OUT = 900
+    private const val NIGHT_ISO = 640
+
+    fun isNight(total: Double, mainsHz: Int, now: Boolean) = iso(total, 0.5 / mainsHz) > if (now) NIGHT_OUT else NIGHT_IN
+
     /** Largest smear, in full-size pixels, that still looks crisp when the photo fills a phone screen. */
     private const val SMEAR_DAY = 4.0
     private const val SMEAR_LAMP = 8.0
@@ -45,8 +53,10 @@ object ExposureProgram {
     }
 
     private fun lamplight(total: Double, speed: Double, lim: SensorLimits, pulse: Double): Double {
-        // Too dark for one pulse and nobody moving much: take two.
-        if (iso(total, pulse) > 2000 && speed < 350) return 2 * pulse
+        // Too dark for one pulse: take as many as the movement allows, up to 1/25 s.
+        val wanted = ceil(iso(total, pulse) / NIGHT_ISO).toInt()
+        val allowed = if (speed < 120) 4 else if (speed < 220) 3 else if (speed < 400) 2 else 1
+        if (iso(total, pulse) > NIGHT_IN && allowed > 1) return pulse * min(wanted, allowed)
         if (speed <= SMEAR_LAMP / pulse * 1.15) return pulse
         val want = (SMEAR_LAMP / speed).coerceIn(1 / 500.0, pulse)
         return max(want, min(pulse, total * 100 / lim.isoMax))
@@ -68,6 +78,16 @@ object ExposureProgram {
         else -> 7
     }
 
+    /** Raw frames carry far more to gain from merging, and at night more frames are awaited after the press. */
+    fun rawCount(iso: Int, burst: Boolean, night: Boolean) = when {
+        burst -> if (iso <= 100) 2 else 4
+        night -> NIGHT_FRAMES
+        iso <= 100 -> 4
+        iso <= 400 -> 6
+        else -> 8
+    }
+    const val NIGHT_FRAMES = 12
+
     private const val LAMP_ISO = 80
 
     /** Lands where mains runs at 60 Hz. Everywhere else is 50. */
@@ -81,6 +101,8 @@ object ExposureProgram {
  */
 class Meter(start: Double) {
     var total = start; private set
+    /** Brighter or darker by choice: 2 is one stop up. */
+    var bias = 1.0
 
     /** [luma] is the small preview image; [weight] gives each of its pixels a say. */
     fun update(luma: ByteArray, weight: (Int) -> Float, frameTotal: Double) {
@@ -97,7 +119,7 @@ class Meter(start: Double) {
         val clip = clipped / luma.size.toDouble()
         // Hold back a little when much of the frame is burning out, such as a bright window or snow.
         val target = TARGET * (1 - 0.45 * ((clip - 0.04) / 0.2).coerceIn(0.0, 1.0))
-        val need = frameTotal * (target / max(s / n, 1e-4)).coerceIn(1 / 8.0, 8.0)
+        val need = frameTotal * (target * bias / max(s / n, 1e-4)).coerceIn(1 / 8.0, 8.0)
         total = exp(ln(total) + 0.3 * (ln(need) - ln(total))).coerceIn(1e-6, 100.0)
     }
 
@@ -114,6 +136,16 @@ class SpeedHold(private val halfLife: Double = 0.8) {
         value = max(speed, value * 0.5.pow(dt / halfLife))
         return value
     }
+}
+
+/**
+ * Phones stamp frames with one of two clocks that drift apart whenever the phone sleeps, and some name the wrong
+ * one. Taking their word can put the tap hours away from every frame, so go by which clock the frames really follow.
+ */
+object FrameClock {
+    /** What to add to System.nanoTime() to get the frames' clock. */
+    fun offset(frame: Long, nanoTime: Long, sinceBoot: Long): Long =
+        if (kotlin.math.abs(frame - sinceBoot) < kotlin.math.abs(frame - nanoTime)) sinceBoot - nanoTime else 0
 }
 
 object FramePicker {
